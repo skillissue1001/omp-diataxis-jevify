@@ -30,6 +30,7 @@ VARIABLES
     inboxRubric,        \* Versions: rubric frozen into the inbox
     inboxVerdict,       \* [Docs -> Verdicts]: verdict recorded per doc
     inboxCitedVer,      \* [Docs -> Versions \cup {-1}]: source version cited by verdict
+    inboxDecidedRubric, \* [Docs -> Versions \cup {-1}]: live rubricVer observed at adjudication time
     ledgerExported,     \* BOOLEAN: whether an adjudication ledger was exported
     ledgerRubric,       \* Versions: rubric frozen in exported ledger
     ledgerVerdict,      \* [Docs -> Verdicts]: exported verdict per doc
@@ -40,7 +41,7 @@ VARIABLES
 
 vars == <<clock, docContentVer, docMtime, rubricVer, parserSchema,
           cacheContentVer, cacheMtime, cacheTs, cacheSchema,
-          lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+          lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
           ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
           ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -60,6 +61,7 @@ Init ==
     /\ inboxRubric = 0
     /\ inboxVerdict = [d \in Docs |-> "pending"]
     /\ inboxCitedVer = [d \in Docs |-> -1]
+    /\ inboxDecidedRubric = [d \in Docs |-> -1]
     /\ ledgerExported = FALSE
     /\ ledgerRubric = 0
     /\ ledgerVerdict = [d \in Docs |-> "pending"]
@@ -75,7 +77,7 @@ AdvanceClock ==
     /\ clock' = clock + 1
     /\ UNCHANGED <<docContentVer, docMtime, rubricVer, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema,
-                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -85,7 +87,7 @@ EditDocSameTick(d) ==
     /\ docContentVer' = [docContentVer EXCEPT ![d] = @ + 1]
     /\ UNCHANGED <<clock, docMtime, rubricVer, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema,
-                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -96,7 +98,7 @@ EditDocNewTick(d) ==
     /\ docMtime' = [docMtime EXCEPT ![d] = clock]
     /\ UNCHANGED <<clock, rubricVer, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema,
-                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -105,7 +107,7 @@ BumpRubric ==
     /\ rubricVer' = rubricVer + 1
     /\ UNCHANGED <<clock, docContentVer, docMtime, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema,
-                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -114,7 +116,7 @@ BumpParserSchema ==
     /\ parserSchema' = parserSchema + 1
     /\ UNCHANGED <<clock, docContentVer, docMtime, rubricVer,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema,
-                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -126,7 +128,7 @@ CacheScanDoc(d) ==
     /\ cacheTs' = [cacheTs EXCEPT ![d] = clock]
     /\ cacheSchema' = [cacheSchema EXCEPT ![d] = parserSchema]
     /\ UNCHANGED <<clock, docContentVer, docMtime, rubricVer, parserSchema,
-                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -137,7 +139,7 @@ CachePruneDoc(d) ==
     /\ cacheTs' = [cacheTs EXCEPT ![d] = -1]
     /\ cacheSchema' = [cacheSchema EXCEPT ![d] = -1]
     /\ UNCHANGED <<clock, docContentVer, docMtime, rubricVer, parserSchema,
-                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   lockOwner, lockFdOpen, inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -150,7 +152,7 @@ AcquireLock(w) ==
     /\ lockFdOpen' = TRUE
     /\ UNCHANGED <<clock, docContentVer, docMtime, rubricVer, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema,
-                   inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -161,7 +163,7 @@ AcquireLockFailed(w) ==
     /\ lockFdOpen' = FALSE
     /\ UNCHANGED <<clock, docContentVer, docMtime, rubricVer, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema,
-                   inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -172,7 +174,7 @@ ReleaseLock(w) ==
     /\ lockFdOpen' = FALSE
     /\ UNCHANGED <<clock, docContentVer, docMtime, rubricVer, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema,
-                   inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer,
+                   inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
                    ledgerExportDocVer, ledgerRevSettled, grantsAuthority>>
 
@@ -185,6 +187,7 @@ OpenInbox(w) ==
     /\ inboxRubric' = rubricVer
     /\ inboxVerdict' = [d \in Docs |-> "pending"]
     /\ inboxCitedVer' = [d \in Docs |-> -1]
+    /\ inboxDecidedRubric' = [d \in Docs |-> -1]
     /\ UNCHANGED <<clock, docContentVer, docMtime, rubricVer, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema, lockOwner, lockFdOpen,
                    ledgerExported, ledgerRubric, ledgerVerdict, ledgerCitedVer,
@@ -197,6 +200,7 @@ AdjudicateDoc(w, d, v) ==
     /\ v \in {"confirmed", "overturned", "unresolved"}
     /\ inboxVerdict' = [inboxVerdict EXCEPT ![d] = v]
     /\ inboxCitedVer' = [inboxCitedVer EXCEPT ![d] = IF v = "unresolved" THEN -1 ELSE docContentVer[d]]
+    /\ inboxDecidedRubric' = [inboxDecidedRubric EXCEPT ![d] = rubricVer]
     /\ UNCHANGED <<clock, docContentVer, docMtime, rubricVer, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema, lockOwner, lockFdOpen,
                    inboxOpen, inboxRubric, ledgerExported, ledgerRubric,
@@ -217,7 +221,7 @@ ExportLedger(w) ==
                             /\ inboxCitedVer[d] = docContentVer[d])
     /\ UNCHANGED <<clock, docContentVer, docMtime, rubricVer, parserSchema,
                    cacheContentVer, cacheMtime, cacheTs, cacheSchema, lockOwner, lockFdOpen,
-                   inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, grantsAuthority>>
+                   inboxOpen, inboxRubric, inboxVerdict, inboxCitedVer, inboxDecidedRubric, grantsAuthority>>
 
 Next ==
     \/ AdvanceClock
@@ -269,6 +273,7 @@ TypeOK ==
     /\ inboxRubric \in Versions
     /\ inboxVerdict \in [Docs -> Verdicts]
     /\ inboxCitedVer \in [Docs -> Versions \cup {-1}]
+    /\ inboxDecidedRubric \in [Docs -> Versions \cup {-1}]
     /\ ledgerExported \in BOOLEAN
     /\ ledgerRubric \in Versions
     /\ ledgerVerdict \in [Docs -> Verdicts]
@@ -291,6 +296,8 @@ InvDecidedAlwaysCited ==
     /\ \A d \in Docs : inboxVerdict[d] \in DecidedVerdicts => inboxCitedVer[d] \in Versions
     /\ ledgerExported => \A d \in Docs : ledgerVerdict[d] \in DecidedVerdicts => ledgerCitedVer[d] \in Versions
 
+InvDecisionMatchesFrozenRubric ==
+    \A d \in Docs : inboxVerdict[d] # "pending" => inboxDecidedRubric[d] = inboxRubric
 InvUnresolvedNeverSettled ==
     (ledgerExported /\ \E d \in Docs : ledgerVerdict[d] = "unresolved") => ~StatusSettled
 

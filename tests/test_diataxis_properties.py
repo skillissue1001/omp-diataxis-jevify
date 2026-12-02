@@ -649,6 +649,205 @@ class TestDiataxisProperties(unittest.TestCase):
                     elif lk.is_symlink():
                         lk.unlink()
 
+    def test_r4_differential_glob_oracle(self) -> None:
+        rng = random.Random(20261202)
+        names = ["a.md", "b.md", "c.md", "A.MD", "D.MD", "e.txt", ".x.md", "].md", "x1.md", "x2.MD", "foo+bar.md"]
+        dirs = ["", "docs", "Docs", "docs/sub", "docs/Sub/Deep", ".hid"]
+        pats = [
+            "*.md", "*.MD", "?.md", "[ab].md", "[!a].md", "[a-c].md", "[]].md", "x?.md",
+            "docs/*.md", "docs/[ab].md", "docs/[!a].md", "docs/[a-c].md", "docs/[]].md", "docs/[]a].md",
+            "docs/**/*.md", "**/*.md", "**/*.MD", "**/[a-c].md", "**/[!a].md", "**/?.md", "**/[]].md",
+            "docs/**/sub/*.md", "Docs/*.md", "docs/a.md", "docs/d.md", "docs/D.MD",
+            "./docs/*.md", "docs/./*.md", "*a*.md", "foo+bar.md", "docs/foo+bar.md", ".*.md", "**/.x.md",
+        ]
+        for trial in range(15):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                for d in rng.sample(dirs, k=rng.randint(2, len(dirs))):
+                    if d:
+                        (root / d).mkdir(parents=True, exist_ok=True)
+                    for n in rng.sample(names, k=rng.randint(1, 6)):
+                        p = (root / d / n) if d else (root / n)
+                        if not p.exists():
+                            p.write_bytes(b"# Doc\n")
+                for pat in pats:
+                    expected = sorted(p.relative_to(root).as_posix() for p in root.glob(pat) if p.is_file())
+                    got_scan = dj.scan_docs(root, globs=[pat])
+                    got_units = sorted(dj.doc_units(root, globs=[pat], include_text=False))
+                    self.assertEqual(got_scan, got_units, f"trial={trial} pat={pat!r}")
+                    if got_scan != expected:
+                        if os.name == "nt":
+                            self.assertEqual(
+                                sorted(os.path.normcase(x) for x in got_scan),
+                                sorted(os.path.normcase(x) for x in expected),
+                                f"trial={trial} pat={pat!r}: want={expected} got={got_scan}",
+                            )
+                        else:
+                            self.fail(f"trial={trial} pat={pat!r}: want={expected} got={got_scan}")
+                # In-segment ** acts like *, trailing ** matches all files below, multi-glob deduplicates
+                self.assertEqual(dj.scan_docs(root, globs=["docs/**.md"]), dj.scan_docs(root, globs=["docs/*.md"]))
+                all_files = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+                self.assertEqual(dj.scan_docs(root, globs=["**"]), all_files)
+                if (root / "docs").is_dir():
+                    under_docs = [f for f in all_files if f.split("/")[0].lower() == "docs" and "/" in f] if os.name == "nt" else [f for f in all_files if f.startswith("docs/")]
+                    self.assertEqual(dj.scan_docs(root, globs=["docs/**"]), under_docs)
+                self.assertEqual(dj.scan_docs(root, globs=["docs/*.md", "docs/[ab].md"]), dj.scan_docs(root, globs=["docs/*.md"]))
+
+        # Trailing ** on a file path must not match the file itself
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "plain").write_bytes(b"# File\n")
+            self.assertEqual(dj.scan_docs(root, globs=["plain/**"]), [])
+
+    def test_r4_mutant_killers_and_evidence_hardening(self) -> None:
+        import contextlib, io, stat, subprocess, threading, time, types
+        from unittest.mock import patch
+
+        # CL-R3-07: editing _ZERO_COUNTS invalidates _PARSER_SIG
+        src_path = SKILL_DIR / "diataxis_jevify.py"
+        src_text = src_path.read_text(encoding="utf-8")
+        zc_old = "_ZERO_COUNTS = {k: 0 for k in _COUNT_KEYS}"
+        self.assertEqual(src_text.count(zc_old), 1)
+        mod = types.ModuleType("_dj_r4_zc")
+        mod.__file__ = str(src_path)
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(src_text.replace(zc_old, "_ZERO_COUNTS = {k: int(k == 'code_blocks') for k in _COUNT_KEYS}", 1), str(src_path), "exec"), mod.__dict__)
+        self.assertNotEqual(mod._PARSER_SIG, dj._PARSER_SIG)
+
+        # F11: changing _split_lines code invalidates _compute_parser_sig
+        def _alt_split(text: str) -> list[str]:
+            return text.splitlines()
+        with patch.object(dj, "_split_lines", _alt_split):
+            self.assertNotEqual(dj._compute_parser_sig(), dj._PARSER_SIG)
+
+        # F03: POSIX ctime inside racy window must miss even when mtime is old and ctime matches
+        now_ns = time.time_ns()
+        old_ns = now_ns - 100_000_000_000
+        racy_c_ns = now_ns - 500_000_000
+        rc = dj.DocCache(None)
+        rc.entries["a.md"] = {"mtime_ns": old_ns, "size": 10, "ctime_ns": racy_c_ns, "ts_ns": now_ns, "sha256": "0" * 64, "line_count": 1, "signals": {}, "sections": []}
+        with patch.object(dj, "_IS_POSIX", True):
+            self.assertIsNone(rc.get("a.md", old_ns, 10, ctime_ns=racy_c_ns))
+
+        # F12: export_adjudications is atomic — failed write keeps old bytes, concurrent reader never sees partial bytes
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "docs").mkdir()
+            (root / "docs" / "a.md").write_text("# Configuration Options\n\n| K | V |\n| --- | --- |\n| x | 1 |\n", encoding="utf-8")
+            units = dj.doc_units(root, granularity="document")
+            Q = dj.compass_rubric()
+            pol = dj.default_policy(Q)
+            mk = lambda v: {"type": "choice", "choice": v, "confidence": 0.9, "probabilities": {v: 0.9}}
+            with contextlib.redirect_stdout(io.StringIO()):
+                states = jv.states(units, dj.render_doc_state)
+                manifest = jv.extraction(units, states, root=root)
+                rows = jv.adopt({"docs/a.md": {"axis_content": mk("cognition"), "axis_context": mk("application"), "quadrant": mk("reference")}}, states, Q, extraction=manifest)
+                rev_a, rev_b = root / "rev_a", root / "rev_b"
+                for rdir, verdict in ((rev_a, "confirmed"), (rev_b, "overturned")):
+                    dj.open_review_inbox(rdir, manifest, rows, Q=Q, policy=pol, question="quadrant", root=root)
+                    asked = jv.review_questions(str(rdir), Q=Q, root=str(root), limit=5)
+                    decs = [{"item": iid, "fingerprint": b["fingerprint"], "view": b["view"], "verdict": verdict, "evidence": [b["citation"]], "note": verdict} for iid, b in asked["bindings"].items()]
+                    jv.adjudicate(str(rdir), decs, Q=Q, reviewer={"kind": "human", "id": "r4"}, root=str(root))
+            out_path = root / "ledger.json"
+            dj.export_adjudications(rev_a, out_path, Q=Q, root=root)
+            old_bytes = out_path.read_bytes()
+            real_write_text = Path.write_text
+            def _partial_fail(self_p: Path, data: str, *a: object, **k: object) -> int:
+                real_write_text(self_p, data[:20], *a, **k)
+                raise OSError("simulated disk full mid-write")
+            with patch.object(Path, "write_text", _partial_fail):
+                with self.assertRaises(OSError):
+                    dj.export_adjudications(rev_b, out_path, Q=Q, root=root)
+            self.assertEqual(out_path.read_bytes(), old_bytes)
+            self.assertEqual([p.name for p in root.glob("*.tmp")], [])
+
+            dj.export_adjudications(rev_b, out_path, Q=Q, root=root)
+            new_bytes = out_path.read_bytes()
+            self.assertNotEqual(old_bytes, new_bytes)
+            valid_blobs = {old_bytes, new_bytes}
+            stop_ev, bad_reads, read_count = threading.Event(), [], [0]
+            def _reader() -> None:
+                while not stop_ev.is_set():
+                    try:
+                        blob = out_path.read_bytes()
+                        read_count[0] += 1
+                        if blob not in valid_blobs:
+                            bad_reads.append(blob[:80])
+                    except OSError:
+                        pass
+            succeeded = 0
+            th = threading.Thread(target=_reader, daemon=True)
+            th.start()
+            try:
+                for i in range(16):
+                    try:
+                        dj.export_adjudications(rev_a if i % 2 == 0 else rev_b, out_path, Q=Q, root=root)
+                        succeeded += 1
+                    except PermissionError:
+                        if sys.platform != "win32":
+                            raise
+                        time.sleep(0.002)
+            finally:
+                stop_ev.set()
+                th.join(5.0)
+            self.assertEqual(bad_reads, [], f"concurrent reader saw partial/corrupt export: {bad_reads[:3]}")
+            self.assertGreater(read_count[0], 0)
+            self.assertGreater(succeeded, 0)
+
+            # CL-R3-05: Windows _publish sets read-only via verified handle, never path-chmodding a swapped victim
+            if sys.platform == "win32":
+                ev_root, outside = root / "ev_r4", root / "outside_r4"
+                (ev_root / "sub").mkdir(parents=True)
+                outside.mkdir()
+                victim = outside / "artifact.json"
+                victim.write_bytes(b"precious, not ours")
+                real_set_ro, swapped, chmod_calls = ev._set_readonly_fd, [], []
+                def _swap_before_ro(fd: int) -> None:
+                    if not swapped:
+                        os.rename(ev_root / "sub", ev_root / "sub-old")
+                        subprocess.run(["cmd", "/c", "mklink", "/J", str(ev_root / "sub"), str(outside)], check=True, capture_output=True)
+                        swapped.append(1)
+                    return real_set_ro(fd)
+                def _fail_chmod(*a: object, **k: object) -> None:
+                    chmod_calls.append(a)
+                    raise AssertionError(f"unexpected os.chmod call during _publish: {a}")
+                try:
+                    with patch.object(ev, "_set_readonly_fd", side_effect=_swap_before_ro), patch.object(os, "chmod", side_effect=_fail_chmod):
+                        ev._publish(ev_root, "sub/artifact.json", b'{"ours":1}')
+                    self.assertTrue(swapped)
+                    self.assertEqual(chmod_calls, [])
+                    self.assertNotEqual(os.stat(victim).st_mode & stat.S_IWRITE, 0)
+                    self.assertEqual(victim.read_bytes(), b"precious, not ours")
+                    published = ev_root / "sub-old" / "artifact.json"
+                    self.assertEqual(os.stat(published).st_mode & stat.S_IWRITE, 0)
+                    self.assertEqual(published.read_bytes(), b'{"ours":1}')
+                finally:
+                    subprocess.run(["cmd", "/c", "rmdir", str(ev_root / "sub")], capture_output=True)
+                    for p in (ev_root, outside):
+                        for child in p.rglob("*"):
+                            with contextlib.suppress(OSError):
+                                os.chmod(child, stat.S_IWRITE | stat.S_IREAD)
+
+    @unittest.skipIf(os.name == "nt", "POSIX st_ctime_ns racy window requires POSIX stat")
+    def test_r4_posix_ctime_racy_window(self) -> None:
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            doc = root / "a.md"
+            doc_a, doc_b = b"# How to AAAA\n\n1. Run it.\n", b"# Why is BBBB\n\n1. Run it.\n"
+            old_ns = time.time_ns() - 100_000_000_000
+            doc.write_bytes(doc_a)
+            os.utime(doc, ns=(old_ns, old_ns))
+            cache = dj.DocCache(None)
+            dj.doc_units(root, cache=cache, include_text=False)
+            doc.write_bytes(doc_b)
+            os.utime(doc, ns=(old_ns, old_ns))
+            c_ns = doc.stat().st_ctime_ns
+            cache.entries["a.md"]["ctime_ns"] = c_ns
+            cache.entries["a.md"]["ts_ns"] = c_ns + 500_000_000
+            u = dj.doc_units(root, cache=cache, include_text=False)["a.md"]
+            self.assertEqual(u["signals"]["headings"], ["Why is BBBB"])
+
 
 if __name__ == "__main__":
     unittest.main()

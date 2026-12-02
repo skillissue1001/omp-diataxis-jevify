@@ -1,15 +1,13 @@
 """Diátaxis-rubric-oriented helper layered on omp-jevify (jv)."""
 from __future__ import annotations
-import contextlib, hashlib, io, json, math, os, re, secrets, stat, sys, threading, time
+import contextlib, fnmatch, hashlib, io, json, math, os, re, secrets, stat, sys, threading, time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping
 
 _SKILL_DIR = Path(__file__).resolve().parent
 _REF_DIR = _SKILL_DIR / "references"
-if str(_SKILL_DIR) not in sys.path:
-    sys.path.insert(0, str(_SKILL_DIR))
-with contextlib.redirect_stdout(io.StringIO()):
-    import jevify as _jevify_mod
+if str(_SKILL_DIR) not in sys.path: sys.path.insert(0, str(_SKILL_DIR))
+with contextlib.redirect_stdout(io.StringIO()): import jevify as _jevify_mod
 jv, _split_lines = _jevify_mod.jv, _jevify_mod._jv_split_lines
 
 COMPASS_TABLE: dict[tuple[str, str], str] = {("action", "acquisition"): "tutorial", ("action", "application"): "how_to", ("cognition", "application"): "reference", ("cognition", "acquisition"): "explanation"}
@@ -32,20 +30,18 @@ _EDGE_CASE_NAMES = {"readme.md": "readme_index", "faq.md": "faq_mixed_risk", "ge
 _REF_FILES = {"quadrants": "quadrants.md", "compass": "compass.md", "anti-patterns": "anti-patterns.md", "antipatterns": "anti-patterns.md"}
 _LEDGER_SCHEMA, _STATUS_SCHEMA, _CACHE_VERSION, _RACY_NS = "diataxis-adjudications/1", "diataxis-adjudications-status/1", 2, 2_000_000_000
 _REPARSE_TAGS, _IS_POSIX = (0xA0000003, 0xA000000C), os.name != "nt"
-_GLOB_TOK_RE, _GLOB_MAP = re.compile(r"\*\*/|\*\*|\*|\?|."), {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+_GLOB_FLAGS = re.IGNORECASE if os.name == "nt" else 0; _ANY_SEG = re.compile(fnmatch.translate("*"), _GLOB_FLAGS)
 _COUNT_KEYS = ("code_blocks", "shell_blocks", "ordered_steps", "table_count", "imperative_lines", "link_bullets")
 _ZERO_COUNTS = {k: 0 for k in _COUNT_KEYS}
 
 def bind_host(judge_batch: Any = None, *, completion: Any = None, wait: Any = None) -> dict[str, bool]:
     for name, value in (("judge_batch", judge_batch), ("completion", completion), ("wait", wait)):
-        if value is not None:
-            setattr(_jevify_mod, name, value)
+        if value is not None: setattr(_jevify_mod, name, value)
     return {name: hasattr(_jevify_mod, name) for name in ("judge_batch", "completion", "wait")}
 
 def load_reference(name: str) -> str:
     filename = _REF_FILES.get(name.removesuffix(".md").strip().lower())
-    if filename is None:
-        raise ValueError(f"Unknown Diátaxis reference {name!r}; expected one of {sorted(_REF_FILES)}")
+    if filename is None: raise ValueError(f"Unknown Diátaxis reference {name!r}; expected one of {sorted(_REF_FILES)}")
     return (_REF_DIR / filename).read_bytes().decode("utf-8")
 
 def _is_reparse(path: Any, st: os.stat_result | None = None) -> bool:
@@ -65,13 +61,27 @@ def _in_root_no_reparse(root_path: Path, cand: Path) -> Path | None:
     try: return rel if cur.resolve().is_relative_to(root_path) else None
     except OSError: return None
 
-def _compile_globs(globs: Iterable[str]) -> tuple[re.Pattern[str], ...]:
-    return tuple(re.compile("^" + _GLOB_TOK_RE.sub(lambda m: _GLOB_MAP.get(m.group(0), re.escape(m.group(0))), re.sub(r"^(?:\./)+", "", p.replace("\\", "/").lstrip("/"))) + "$") for p in globs)
+def _compile_glob(pattern: str) -> tuple[re.Pattern[str] | None, ...]:
+    segs: list[re.Pattern[str] | None] = []
+    for seg in pattern.replace("\\", "/").split("/"):
+        if not seg or seg == "." or (seg == "**" and segs and segs[-1] is None): continue
+        segs.append(None if seg == "**" else re.compile(fnmatch.translate(seg), _GLOB_FLAGS))
+    return (*segs, _ANY_SEG) if (segs and segs[-1] is None) else tuple(segs)
+def _compile_globs(globs: Iterable[str]) -> tuple[tuple[re.Pattern[str] | None, ...], ...]: return tuple(_compile_glob(p) for p in globs)
+def _match_segs(parts: list[str], segs: tuple[re.Pattern[str] | None, ...]) -> bool:
+    if not segs: return False
+    pi = si = 0; star_si = star_pi = -1; np, ns = len(parts), len(segs)
+    while pi < np:
+        if si < ns and segs[si] is None: star_si, star_pi, si = si, pi, si + 1
+        elif si < ns and segs[si].match(parts[pi]): pi += 1; si += 1
+        elif star_si != -1: star_pi += 1; pi, si = star_pi, star_si + 1
+        else: return False
+    return si == ns
+def _matches_file(rel: str, name: str, pats: tuple[tuple[re.Pattern[str] | None, ...], ...] | None) -> bool:
+    if pats is None: return name.lower().endswith((".md", ".mdx"))
+    parts = rel.split("/"); return any(_match_segs(parts, s) for s in pats)
 
-def _matches_file(rel: str, name: str, pats: tuple[re.Pattern[str], ...] | None) -> bool:
-    return name.lower().endswith((".md", ".mdx")) if pats is None else any(p.match(rel) for p in pats)
-
-def _scan_dir(dpath: str, prefix: str, skip: frozenset[str] | set[str], seen: set[tuple[int, int]], stack: list[tuple[str, str]], out: list[tuple[str, str, int, int, int]], pats: tuple[re.Pattern[str], ...] | None) -> None:
+def _scan_dir(dpath: str, prefix: str, skip: frozenset[str] | set[str], seen: set[tuple[int, int]], stack: list[tuple[str, str]], out: list[tuple[str, str, int, int, int]], pats: tuple[tuple[re.Pattern[str] | None, ...], ...] | None) -> None:
     try: it = os.scandir(dpath)
     except OSError: return
     with it as entries:
@@ -87,11 +97,10 @@ def _scan_dir(dpath: str, prefix: str, skip: frozenset[str] | set[str], seen: se
             elif stat.S_ISREG(st.st_mode) and _matches_file(f"{prefix}{name}", name, pats):
                 out.append((f"{prefix}{name}", entry.path, st.st_mtime_ns, st.st_size, st.st_ctime_ns if _IS_POSIX else 0))
 
-def _walk_tree(root_str: str, skip: frozenset[str] | set[str], pats: tuple[re.Pattern[str], ...] | None = None) -> list[tuple[str, str, int, int, int]]:
+def _walk_tree(root_str: str, skip: frozenset[str] | set[str], pats: tuple[tuple[re.Pattern[str] | None, ...], ...] | None = None) -> list[tuple[str, str, int, int, int]]:
     seen: set[tuple[int, int]] = set()
     with contextlib.suppress(OSError):
-        rst = os.stat(root_str)
-        if rst.st_ino: seen.add((rst.st_dev, rst.st_ino))
+        if (rst := os.stat(root_str)).st_ino: seen.add((rst.st_dev, rst.st_ino))
     out, stack = [], [(root_str, "")]
     while stack: _scan_dir(*stack.pop(), skip, seen, stack, out, pats)
     out.sort(); return out
@@ -203,8 +212,7 @@ class DocCache:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and data.get("version") == _CACHE_VERSION and data.get("parser") == _PARSER_SIG and isinstance(data.get("entries"), dict):
                     self.entries = {k: v for k, v in data["entries"].items() if isinstance(k, str) and _valid_cache_entry(v)}
-            except (OSError, ValueError):
-                self.entries = {}
+            except (OSError, ValueError): self.entries = {}
     def get(self, rel_posix: str, mtime_ns: int, size: int, *, sha: str | None = None, ctime_ns: int = 0) -> dict[str, Any] | None:
         entry = self.entries.get(rel_posix)
         if not isinstance(entry, dict): return None
@@ -281,7 +289,7 @@ def _compute_parser_sig() -> str:
     for p in (_HEADING_RE, _CLOSE_HASH_RE, _ORDERED_STEP_RE, _SLUG_RE, _TABLE_SEP_RE, _LINK_ITEM_RE, _TUTORIAL_CUE_RE, _HOWTO_HEADING_RE, _REFERENCE_HEADING_RE, _EXPLANATION_CUE_RE, _FIRST_PERSON_OPINION_RE, _IMPERATIVE_CMD_RE):
         h.update(f"{p.pattern}:{p.flags}|".encode())
     for q, p in _QUADRANT_HEADING_PATTERNS: h.update(f"{q}:{p.pattern}:{p.flags}|".encode())
-    h.update(repr((sorted(_IMP_STARTS), _SHELL_TOKENS, sorted(_EDGE_CASE_NAMES.items()), _COUNT_KEYS)).encode())
+    h.update(repr((sorted(_IMP_STARTS), _SHELL_TOKENS, sorted(_EDGE_CASE_NAMES.items()), _COUNT_KEYS, repr(_ZERO_COUNTS))).encode())
     return h.hexdigest()[:12]
 _PARSER_SIG = _compute_parser_sig()
 
@@ -292,8 +300,7 @@ def _emit_sections(units: dict[str, dict[str, Any]], rel_posix: str, entry: dict
         return
     for idx, sec in enumerate(secs):
         u = {"file": rel_posix, "line": sec["line"], "end_line": sec["end_line"], "heading": sec["heading"], "sha256": digest, "signals": _copy_signals(sec["signals"])}
-        if include_text:
-            u["text"] = sec_texts[idx] if sec_texts is not None else ("\n".join(raw_lines[sec["line"] - 1 : sec["end_line"]]) if raw_lines is not None else "")
+        if include_text: u["text"] = sec_texts[idx] if sec_texts is not None else ("\n".join(raw_lines[sec["line"] - 1 : sec["end_line"]]) if raw_lines is not None else "")
         units[f"{rel_posix}::{sec['key']}"] = u
 
 def doc_units(root: str | os.PathLike[str], paths: Iterable[str] | None = None, *, granularity: str = "document", globs: Iterable[str] | None = None, cache: DocCache | None = None, include_text: bool = True) -> dict[str, dict[str, Any]]:
@@ -311,8 +318,7 @@ def _settle_empty(Q: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any] |
     if Q is None: return {"quadrant": "insufficient"}
     out: dict[str, Any] = {}
     for qid, spec in Q.items():
-        if spec["type"] == "bool":
-            out[qid] = 0.0; continue
+        if spec["type"] == "bool": out[qid] = 0.0; continue
         ch = (spec.get("criteria") or {}) if spec["type"] == "choice" else {}
         pick = "insufficient" if "insufficient" in ch else ("ambiguous_ask_user" if "ambiguous_ask_user" in ch else None)
         if pick is None: return None

@@ -156,6 +156,55 @@ def _final_path_from_fd(fd):
         return Path(raw[4:])
     return Path(raw)
 
+def _open_temp_excl(path):
+    if sys.platform != "win32":
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    fn = ctypes.windll.kernel32.CreateFileW
+    fn.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    fn.restype = wintypes.HANDLE
+    handle = fn(str(path), 0x40000000 | 0x80 | 0x100, 7, None, 1, 0x80, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError()
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_BINARY)
+    except OSError:
+        ctypes.windll.kernel32.CloseHandle(handle)
+        raise
+
+
+def _set_readonly_fd(fd):
+    if sys.platform != "win32":
+        os.fchmod(fd, stat.S_IREAD)
+        return
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class _FileBasicInfo(ctypes.Structure):
+        _fields_ = [("CreationTime", wintypes.LARGE_INTEGER), ("LastAccessTime", wintypes.LARGE_INTEGER),
+                    ("LastWriteTime", wintypes.LARGE_INTEGER), ("ChangeTime", wintypes.LARGE_INTEGER),
+                    ("FileAttributes", wintypes.DWORD)]
+
+    k32 = ctypes.windll.kernel32
+    handle = msvcrt.get_osfhandle(fd)
+    get_info = k32.GetFileInformationByHandleEx
+    get_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    get_info.restype = wintypes.BOOL
+    set_info = k32.SetFileInformationByHandle
+    set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    set_info.restype = wintypes.BOOL
+    info = _FileBasicInfo()
+    if not get_info(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError()
+    info.CreationTime = info.LastAccessTime = info.LastWriteTime = info.ChangeTime = 0
+    info.FileAttributes |= 0x1
+    if not set_info(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError()
+
+
 
 def _verify_dir_no_escape(parent, expected_parent, root_resolved, relative):
     if _is_reparse(parent):
@@ -265,7 +314,7 @@ def _publish(root, relative, data):
             temp_name = ".pending-" + secrets.token_hex(16)
             temporary = parent / temp_name
             expected_temp = expected_parent / temp_name
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            fd = _open_temp_excl(temporary)
             temp_unlinked = False
             cleanup_path = temporary
             try:
@@ -277,25 +326,28 @@ def _publish(root, relative, data):
                     stream.write(data)
                     stream.flush()
                     os.fsync(stream.fileno())
-                _verify_dir_no_escape(parent, expected_parent, root_resolved, relative)
-                if _is_reparse(target):
-                    raise ValueError(f"symlink or junction refused: {relative}")
-                try:
-                    os.link(temporary, target)
-                except FileExistsError:
-                    if _read(root, path, len(data)) != data:
-                        raise ValueError(f"immutable artifact conflicts: {relative}")
-                    return
-                os.unlink(temporary)
-                temp_unlinked = True
-                vfd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-                try:
-                    actual_target, ok = _verify_fd_path(vfd, expected_target, root_resolved)
-                finally:
-                    os.close(vfd)
-                if not ok:
-                    raise ValueError(f"path escapes its declared root: {relative}")
-                os.chmod(target, stat.S_IREAD)
+                    if sys.platform != "win32":
+                        _set_readonly_fd(stream.fileno())
+                    _verify_dir_no_escape(parent, expected_parent, root_resolved, relative)
+                    if _is_reparse(target):
+                        raise ValueError(f"symlink or junction refused: {relative}")
+                    try:
+                        os.link(temporary, target)
+                    except FileExistsError:
+                        if _read(root, path, len(data)) != data:
+                            raise ValueError(f"immutable artifact conflicts: {relative}")
+                        return
+                    os.unlink(temporary)
+                    temp_unlinked = True
+                    vfd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                    try:
+                        _, ok = _verify_fd_path(vfd, expected_target, root_resolved)
+                    finally:
+                        os.close(vfd)
+                    if not ok:
+                        raise ValueError(f"path escapes its declared root: {relative}")
+                    if sys.platform == "win32":
+                        _set_readonly_fd(stream.fileno())
             finally:
                 if not temp_unlinked:
                     with contextlib.suppress(OSError):
