@@ -1297,11 +1297,12 @@ class TestDiataxisProperties(unittest.TestCase):
                 dj.doc_units(root, paths=["gone.md"])
 
             # Compare directly against upstream v0.3.2 git blob when git is present
+            git_exe = shutil.which("git")
             git_show = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "show", "bcfcada5:skills/omp-diataxis-jevify/diataxis_jevify.py"],
+                [git_exe, "-C", str(REPO_ROOT), "show", "bcfcada5:skills/omp-diataxis-jevify/diataxis_jevify.py"],
                 capture_output=True, text=True, encoding="utf-8",
-            )
-            if git_show.returncode == 0 and git_show.stdout.strip():
+            ) if git_exe else None
+            if git_show is not None and git_show.returncode == 0 and git_show.stdout.strip():
                 up = types.ModuleType("_dj_upstream_v032")
                 up.__file__ = str(SKILL_DIR / "diataxis_jevify.py")
                 with contextlib.redirect_stdout(io.StringIO()):
@@ -1653,14 +1654,119 @@ class TestDiataxisProperties(unittest.TestCase):
         def _norm_map(m: dict[str, str]) -> dict[str, str]:
             return {os.path.normcase(k): v for k, v in m.items()} if os.name == "nt" else m
 
-        def _is_313_only(pat: str) -> bool:
-            from pathlib import PurePath
-            p = PurePath(pat)
-            if not p.anchor and not p.parts:
-                return True
-            segs = [s for s in (pat.replace("\\", "/") if os.name == "nt" else pat).split("/") if s and s != "."]
-            return (bool(segs) and segs[-1] == "**") or any("**" in s and s != "**" for s in segs)
+        # Single per-version in-process Path.glob contract table:
+        # Each entry maps (syntax_class, first_matching_py_version, predicate, recorded_313_contract_fn).
+        # - trailing_sep: Python 3.11 changed Path.glob to return only directories on trailing sep/altsep
+        #   (https://docs.python.org/3.11/library/pathlib.html#pathlib.Path.glob).
+        # - explicit_case_sensitive: Python 3.12 added case_sensitive= (POSIX default is already True on 3.10/3.11).
+        # - empty_or_dot, in_segment_globstar, trailing_globstar: Python 3.13 standardized ValueError on empty/dot,
+        #   in-segment '**' as '*', and file-matching semantics for trailing '**'.
+        from pathlib import PurePath
+        import re as _re
+        native_seps = ("/", "\\") if os.name == "nt" else ("/",)
+        CASE_SENSITIVE_MIN_VERSION = (3, 12)
 
+        def _norm_glob_segs(pat: str) -> list[str]:
+            raw = pat.replace("\\", "/") if os.name == "nt" else pat
+            return [s for s in raw.split("/") if s and s != "."]
+
+        def _run_inproc_glob(r: Path, pat: str) -> dict[str, object]:
+            try:
+                files = {}
+                if sys.version_info >= CASE_SENSITIVE_MIN_VERSION:
+                    it_g = r.glob(pat, case_sensitive=(os.name != "nt"))
+                else:
+                    it_g = r.glob(pat)
+                for q in it_g:
+                    if not q.is_file():
+                        continue
+                    rel = q.relative_to(r).as_posix()
+                    if any(s in skip for s in rel.split("/")[:-1]):
+                        continue
+                    files[rel] = hashlib.sha256(q.read_bytes()).hexdigest()
+                return {"files": dict(sorted(files.items()))}
+            except Exception as exc:
+                return {"exc": type(exc).__name__}
+
+        def _recorded_pre313_glob(r: Path, pat: str) -> dict[str, object]:
+            if pat.endswith(native_seps):
+                return {"files": {}}
+            segs: list[str] = []
+            for seg in _norm_glob_segs(pat):
+                if seg == "**":
+                    if not segs or segs[-1] != "**":
+                        segs.append("**")
+                else:
+                    segs.append(_re.sub(r"\*{2,}", "*", seg))
+            if not segs or segs[-1] != "**":
+                return _run_inproc_glob(r, "/".join(segs))
+            prefix_segs = segs[:-1]
+            if not prefix_segs:
+                dirs = [r]
+            else:
+                pref = "/".join(prefix_segs)
+                it_d = r.glob(pref, case_sensitive=(os.name != "nt")) if sys.version_info >= CASE_SENSITIVE_MIN_VERSION else r.glob(pref)
+                dirs = [d for d in it_d if d.is_dir()]
+            files: dict[str, str] = {}
+            for d in dirs:
+                for dp, dnames, fnames_d in os.walk(d):
+                    dnames[:] = [dn for dn in dnames if dn not in skip]
+                    for fn in fnames_d:
+                        fp = Path(dp) / fn
+                        rel = fp.relative_to(r).as_posix()
+                        if any(s in skip for s in rel.split("/")[:-1]):
+                            continue
+                        files[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+            return {"files": dict(sorted(files.items()))}
+
+        inproc_version_table = (
+            (
+                "empty_or_dot",
+                (3, 13),
+                lambda pat: (not PurePath(pat).anchor and not PurePath(pat).parts),
+                lambda _r, _pat: {"exc": "ValueError"},
+            ),
+            (
+                "trailing_sep",
+                (3, 11),
+                lambda pat: (not PurePath(pat).anchor and bool(PurePath(pat).parts) and pat.endswith(native_seps)),
+                lambda _r, _pat: {"files": {}},
+            ),
+            (
+                "in_segment_globstar",
+                (3, 13),
+                lambda pat: (
+                    not PurePath(pat).anchor
+                    and bool(PurePath(pat).parts)
+                    and any("**" in s and s != "**" for s in _norm_glob_segs(pat))
+                ),
+                _recorded_pre313_glob,
+            ),
+            (
+                "trailing_globstar",
+                (3, 13),
+                lambda pat: (
+                    not PurePath(pat).anchor
+                    and bool(PurePath(pat).parts)
+                    and not pat.endswith(native_seps)
+                    and bool(_norm_glob_segs(pat))
+                    and _norm_glob_segs(pat)[-1] == "**"
+                ),
+                _recorded_pre313_glob,
+            ),
+            (
+                "explicit_case_sensitive",
+                CASE_SENSITIVE_MIN_VERSION,
+                lambda _pat: False,
+                _run_inproc_glob,
+            ),
+        )
+
+        def _inproc_contract_oracle(r: Path, pat: str) -> dict[str, object]:
+            for _cls, min_ver, pred, recorded_fn in inproc_version_table:
+                if sys.version_info < min_ver and pred(pat):
+                    return recorded_fn(r, pat)
+            return _run_inproc_glob(r, pat)
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
             (base / "outside.md").write_bytes(b"# Outside secret\n")
@@ -1775,31 +1881,20 @@ class TestDiataxisProperties(unittest.TestCase):
                         elif _norm_map(got_v["files"]) != _norm_map(want_v["files"]):  # type: ignore[arg-type]
                             mismatches.append(f"{label} t={t_idx} {pat!r}: got={got_v['files']} want={want_v['files']}")
 
-            # Oracle 2: in-process Path.glob for non-3.13-only classes + exact 3.13 checks for 3.13-only classes
+            # Oracle 2: in-process Path.glob governed by inproc_version_table (every row checked; 0 rows skipped)
+            inproc_checked = 0
             for t_idx, item in enumerate(cases_spec):
                 r = Path(str(item["root"]))
                 for pat in item["pats"]:  # type: ignore[union-attr]
+                    inproc_checked += 1
                     got_v = got_all[t_idx][pat]
-                    if sys.version_info >= (3, 13) or not _is_313_only(pat):
-                        try:
-                            files = {}
-                            it_g = r.glob(pat, case_sensitive=(os.name != "nt")) if sys.version_info >= (3, 12) else r.glob(pat)
-                            for q in it_g:
-                                if not q.is_file():
-                                    continue
-                                rel = q.relative_to(r).as_posix()
-                                if any(s in skip for s in rel.split("/")[:-1]):
-                                    continue
-                                files[rel] = hashlib.sha256(q.read_bytes()).hexdigest()
-                            want_v: dict[str, object] = {"files": dict(sorted(files.items()))}
-                        except Exception as exc:
-                            want_v = {"exc": type(exc).__name__}
-                        if "exc" in want_v or "exc" in got_v:
-                            if got_v != want_v:
-                                mismatches.append(f"inproc t={t_idx} {pat!r}: got={got_v} want={want_v}")
-                        elif _norm_map(got_v["files"]) != _norm_map(want_v["files"]):  # type: ignore[arg-type]
-                            mismatches.append(f"inproc t={t_idx} {pat!r}: got={got_v['files']} want={want_v['files']}")
-                # Recorded 3.13 contract checks on 3.11/3.12 (also verified by 3.13/3.14 subprocesses above)
+                    want_v = _inproc_contract_oracle(r, pat)
+                    if "exc" in want_v or "exc" in got_v:
+                        if got_v != want_v:
+                            mismatches.append(f"inproc t={t_idx} {pat!r}: got={got_v} want={want_v}")
+                    elif _norm_map(got_v["files"]) != _norm_map(want_v["files"]):  # type: ignore[arg-type]
+                        mismatches.append(f"inproc t={t_idx} {pat!r}: got={got_v['files']} want={want_v['files']}")
+                # Explicit recorded 3.13 contract invariants across all interpreter versions
                 self.assertEqual(got_all[t_idx]["plain/**"], {"files": {}})
                 self.assertEqual(got_all[t_idx]["docs/a**a.md"], got_all[t_idx]["docs/a*a.md"] if "docs/a*a.md" in got_all[t_idx] else {"files": {k: u["sha256"] for k, u in sorted(dj.doc_units(r, globs=["docs/a*a.md"]).items())}})
                 for bad_empty in ("", ".", "./", "./.", "././", ".//"):
@@ -1809,6 +1904,7 @@ class TestDiataxisProperties(unittest.TestCase):
 
             if ext_oracles:
                 self.assertEqual(ext_checked, len(ext_oracles))
+            self.assertEqual(inproc_checked, total_cases)
             self.assertGreaterEqual(total_cases, 400)
             self.assertEqual(mismatches, [], "\n".join(mismatches[:10]))
 
