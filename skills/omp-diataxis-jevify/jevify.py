@@ -96,6 +96,36 @@ class _JvBundle:
             raise RuntimeError("durable jevify bundles need POSIX flock") from error
         return fcntl
 
+    @classmethod
+    def _lock_fd(cls, fd, *, blocking=False):
+        if _jv_sys.platform == "win32":
+            import errno as _jv_errno
+            import msvcrt as _jv_msvcrt
+            while True:
+                _jv_os.lseek(fd, 0, _jv_os.SEEK_SET)
+                try:
+                    _jv_msvcrt.locking(fd, _jv_msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError as error:
+                    if error.errno in (_jv_errno.EACCES, _jv_errno.EDEADLK, _jv_errno.EAGAIN):
+                        if not blocking:
+                            raise BlockingIOError("bundle lock held") from None
+                        _jv_time.sleep(0.01)
+                        continue
+                    raise
+        fcntl = cls._flock()
+        fcntl.flock(fd, fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB))
+
+    @classmethod
+    def _unlock_fd(cls, fd):
+        if _jv_sys.platform == "win32":
+            import msvcrt as _jv_msvcrt
+            _jv_os.lseek(fd, 0, _jv_os.SEEK_SET)
+            _jv_msvcrt.locking(fd, _jv_msvcrt.LK_UNLCK, 1)
+            return
+        fcntl = cls._flock()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
     @staticmethod
     def host():
         """Host identity recorded with each host batch. The boot ID bounds one host session."""
@@ -112,13 +142,12 @@ class _JvBundle:
 
     def acquire(self, *, wait=0.0):
         """Take the exclusive lock, polling for up to `wait` seconds before refusing a live owner."""
-        fcntl = self._flock()
         self.path.mkdir(parents=True, exist_ok=True)
         fd = _jv_os.open(self.path / self.LOCK, _jv_os.O_RDWR | _jv_os.O_CREAT, 0o600)
         deadline = _jv_time.monotonic() + wait
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_fd(fd, blocking=False)
                 break
             except OSError as error:
                 if not isinstance(error, BlockingIOError):
@@ -140,8 +169,7 @@ class _JvBundle:
             return
         fd, self._fd = self._fd, None
         try:
-            fcntl = self._flock()
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            self._unlock_fd(fd)
         finally:
             _jv_os.close(fd)
 
@@ -3546,14 +3574,13 @@ class jv:
             return entries
 
         def _locked(self, act):
-            fcntl = _JvBundle._flock()
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.path, "a+b") as handle:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                _JvBundle._lock_fd(handle.fileno(), blocking=True)
                 try:
                     return act(handle, self._read(handle))
                 finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    _JvBundle._unlock_fd(handle.fileno())
 
         def entries(self):
             return self._locked(lambda handle, entries: entries)

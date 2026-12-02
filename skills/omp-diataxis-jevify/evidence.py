@@ -113,9 +113,30 @@ def _relative(value, *, directory=False):
     return path
 
 
+_HAS_DIR_FD = hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+
+
 @contextlib.contextmanager
 def _directory(root, parts=(), *, create=False):
-    """Walk with directory descriptors: neither reads nor publication follow symlinks."""
+    """Walk with directory descriptors on POSIX, or verified symlink-free paths on Windows."""
+    if not _HAS_DIR_FD:
+        root_path = Path(root)
+        if root_path.is_symlink():
+            raise OSError(f"symlink root refused: {root}")
+        root_resolved = root_path.resolve()
+        current = root_path
+        for part in parts:
+            current = current / part
+            if create and not current.exists():
+                current.mkdir(mode=0o700, exist_ok=True)
+            if current.is_symlink():
+                raise OSError(f"symlink directory refused: {current}")
+            if not current.is_dir():
+                raise NotADirectoryError(str(current))
+            if not current.resolve().is_relative_to(root_resolved):
+                raise ValueError("path escapes its declared root")
+        yield current
+        return
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in parts:
@@ -135,6 +156,22 @@ def _directory(root, parts=(), *, create=False):
 def _read(root, relative, maximum):
     path = _relative(str(relative))
     with _directory(root, path.parts[:-1]) as parent:
+        if not _HAS_DIR_FD:
+            target = parent / path.name
+            if target.is_symlink():
+                raise ValueError(f"symlink refused: {relative}")
+            info = os.lstat(target)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"not a regular file: {relative}")
+            if not target.resolve().is_relative_to(Path(root).resolve()):
+                raise ValueError("path escapes its declared root")
+            if info.st_size > maximum:
+                raise ValueError(f"file exceeds byte limit: {relative}")
+            with open(target, "rb") as stream:
+                data = stream.read(maximum + 1)
+                if len(data) > maximum:
+                    raise ValueError(f"file exceeds byte limit: {relative}")
+                return data
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
             size = os.fstat(stream.fileno())
@@ -152,6 +189,32 @@ def _publish(root, relative, data):
     """Publish complete bytes with no-clobber link; crash leaves no admitted partial file."""
     path = _relative(str(relative))
     with _directory(root, path.parts[:-1], create=True) as parent:
+        if not _HAS_DIR_FD:
+            target = parent / path.name
+            temporary = parent / (".pending-" + secrets.token_hex(16))
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if target.is_symlink():
+                    raise ValueError(f"symlink refused: {relative}")
+                try:
+                    os.link(temporary, target)
+                except FileExistsError:
+                    if _read(root, path, len(data)) != data:
+                        raise ValueError(f"immutable artifact conflicts: {relative}")
+                except OSError:
+                    if target.exists():
+                        if _read(root, path, len(data)) != data:
+                            raise ValueError(f"immutable artifact conflicts: {relative}")
+                    else:
+                        os.replace(temporary, target)
+            finally:
+                if temporary.exists():
+                    os.unlink(temporary)
+            return
         temporary = ".pending-" + secrets.token_hex(16)
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o600, dir_fd=parent)
@@ -170,7 +233,6 @@ def _publish(root, relative, data):
             os.fsync(parent)
         finally:
             os.unlink(temporary, dir_fd=parent)
-
 
 def _decode(data, label):
     try:
@@ -329,7 +391,7 @@ def _inventory(root, descriptor, limits):
                         raise ValueError("inventory traversal exceeds bound")
                     names.append(entry.name)
             for name in sorted(names):
-                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                mode = (os.stat(name, dir_fd=fd, follow_symlinks=False) if _HAS_DIR_FD else os.lstat(fd / name)).st_mode
                 relative = PurePosixPath(*relative_parts, name)
                 if stat.S_ISLNK(mode):
                     raise ValueError("inventory contains a symlink")
