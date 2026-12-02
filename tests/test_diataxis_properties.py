@@ -848,6 +848,40 @@ class TestDiataxisProperties(unittest.TestCase):
             u = dj.doc_units(root, cache=cache, include_text=False)["a.md"]
             self.assertEqual(u["signals"]["headings"], ["Why is BBBB"])
 
+    def test_r4_atomic_write_replace_retry(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "state.json"
+            target.write_text('{"v": 0}\n', encoding="utf-8")
+            real_replace = os.replace
+
+            calls = [0]
+            def _flaky_replace(src: object, dst: object) -> None:
+                calls[0] += 1
+                if calls[0] <= 2:
+                    raise PermissionError("transient Windows sharing lock")
+                real_replace(src, dst)
+
+            with patch.object(os, "replace", side_effect=_flaky_replace):
+                dj._atomic_write(target, '{"v": 1}\n')
+            self.assertEqual(calls[0], 3)
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"v": 1}\n')
+            self.assertEqual(list(root.glob("*.tmp")), [])
+
+            fail_calls = [0]
+            def _always_fail(src: object, dst: object) -> None:
+                fail_calls[0] += 1
+                raise PermissionError("persistent lock")
+
+            with patch.object(os, "replace", side_effect=_always_fail):
+                with self.assertRaises(PermissionError):
+                    dj._atomic_write(target, '{"v": 2}\n')
+            self.assertEqual(fail_calls[0], 4)
+            self.assertEqual(target.read_text(encoding="utf-8"), '{"v": 1}\n')
+            self.assertEqual(list(root.glob("*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

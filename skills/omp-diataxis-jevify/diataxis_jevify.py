@@ -3,9 +3,7 @@ from __future__ import annotations
 import contextlib, fnmatch, hashlib, io, json, math, os, re, secrets, stat, sys, threading, time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping
-
-_SKILL_DIR = Path(__file__).resolve().parent
-_REF_DIR = _SKILL_DIR / "references"
+_SKILL_DIR = Path(__file__).resolve().parent; _REF_DIR = _SKILL_DIR / "references"
 if str(_SKILL_DIR) not in sys.path: sys.path.insert(0, str(_SKILL_DIR))
 with contextlib.redirect_stdout(io.StringIO()): import jevify as _jevify_mod
 jv, _split_lines = _jevify_mod.jv, _jevify_mod._jv_split_lines
@@ -43,14 +41,12 @@ def load_reference(name: str) -> str:
     filename = _REF_FILES.get(name.removesuffix(".md").strip().lower())
     if filename is None: raise ValueError(f"Unknown Diátaxis reference {name!r}; expected one of {sorted(_REF_FILES)}")
     return (_REF_DIR / filename).read_bytes().decode("utf-8")
-
 def _is_reparse(path: Any, st: os.stat_result | None = None) -> bool:
     if hasattr(path, "is_junction") and path.is_junction(): return True
     if st is None:
         try: st = os.lstat(path)
         except OSError: return False
     return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in _REPARSE_TAGS
-
 def _in_root_no_reparse(root_path: Path, cand: Path) -> Path | None:
     try: rel = cand.relative_to(root_path)
     except ValueError: return None
@@ -60,7 +56,6 @@ def _in_root_no_reparse(root_path: Path, cand: Path) -> Path | None:
         if _is_reparse(cur): return None
     try: return rel if cur.resolve().is_relative_to(root_path) else None
     except OSError: return None
-
 def _compile_glob(pattern: str) -> tuple[re.Pattern[str] | None, ...]:
     segs: list[re.Pattern[str] | None] = []
     for seg in pattern.replace("\\", "/").split("/"):
@@ -185,17 +180,23 @@ def parse_markdown(text: str, *, path: str | None = None) -> tuple[list[dict[str
     return [{k: s[k] for k in ("key", "level", "heading", "line", "end_line", "text")} for s in raw_secs], doc_sig
 def markdown_sections(text: str) -> list[dict[str, Any]]: return parse_markdown(text)[0]
 def diataxis_signals(text: str, *, path: str | None = None) -> dict[str, Any]: return _parse_full(text, path=path, include_text=False, need_sections=False)[1]
-
 def _copy_signals(sig: Mapping[str, Any]) -> dict[str, Any]:
     return {**sig, **{k: list(sig[k]) for k in ("headings", "explicit_quadrant_headings") if k in sig}}
-
+def _replace_retry(tmp: Path, path: Path) -> None:
+    for attempt in range(3):
+        time.sleep(0.01)
+        try: os.replace(tmp, path); return
+        except PermissionError:
+            if attempt == 2: raise
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
     try: tmp.write_text(text, encoding="utf-8"); os.replace(tmp, path)
+    except PermissionError:
+        if not tmp.exists(): raise
+        _replace_retry(tmp, path)
     finally:
         with contextlib.suppress(OSError): tmp.unlink()
-
 _ENTRY_INTS, _SEC_INTS = ("mtime_ns", "size", "ts_ns", "line_count"), ("level", "line", "end_line")
 def _valid_sec(s: Any) -> bool:
     return isinstance(s, dict) and isinstance(s.get("key"), str) and isinstance(s.get("heading"), str) and isinstance(s.get("signals"), dict) and all(type(s.get(k)) is int for k in _SEC_INTS)
@@ -442,9 +443,7 @@ def audit_summary(rows: Iterable[Mapping[str, Any]], *, min_confidence: float = 
     unresolved, contradictions, total = [], [], 0
     for row in rows:
         total, key = total + 1, _row_id(row)
-        if bool(row.get("error")) or row.get("ok") is False:
-            unresolved.append(key)
-            continue
+        if bool(row.get("error")) or row.get("ok") is False: unresolved.append(key); continue
         _tally_quadrant(row, key, min_confidence, allow_unknown_provenance, q_counts, o_counts, unresolved, contradictions)
         _tally_violation(row, key, min_confidence, v_counts, unresolved)
     pure_total = sum(q_counts.values())
