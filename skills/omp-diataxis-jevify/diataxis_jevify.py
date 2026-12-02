@@ -10,7 +10,7 @@ if str(_SKILL_DIR) not in sys.path:
     sys.path.insert(0, str(_SKILL_DIR))
 with contextlib.redirect_stdout(io.StringIO()):
     import jevify as _jevify_mod
-jv = _jevify_mod.jv
+jv, _split_lines = _jevify_mod.jv, _jevify_mod._jv_split_lines
 
 COMPASS_TABLE: dict[tuple[str, str], str] = {("action", "acquisition"): "tutorial", ("action", "application"): "how_to", ("cognition", "application"): "reference", ("cognition", "acquisition"): "explanation"}
 QUADRANTS: tuple[str, ...] = ("tutorial", "how_to", "reference", "explanation")
@@ -30,8 +30,9 @@ _QUADRANT_HEADING_PATTERNS = (("tutorial", re.compile(r"\b(tutorial|getting star
 _IMP_STARTS, _SHELL_TOKENS = frozenset("reicasdotp"), ("sh", "bash", "zsh", "shell", "console")
 _EDGE_CASE_NAMES = {"readme.md": "readme_index", "faq.md": "faq_mixed_risk", "getting-started.md": "getting_started_mixed_risk", "getting_started.md": "getting_started_mixed_risk", "quickstart.md": "getting_started_mixed_risk", "troubleshooting.md": "troubleshooting_howto_or_explanation"}
 _REF_FILES = {"quadrants": "quadrants.md", "compass": "compass.md", "anti-patterns": "anti-patterns.md", "antipatterns": "anti-patterns.md"}
-_LEDGER_SCHEMA, _STATUS_SCHEMA, _CACHE_VERSION, _RACY_NS = "diataxis-adjudications/1", "diataxis-adjudications-status/1", 2, 50_000_000
-_REPARSE_TAGS = (0xA0000003, 0xA000000C)
+_LEDGER_SCHEMA, _STATUS_SCHEMA, _CACHE_VERSION, _RACY_NS = "diataxis-adjudications/1", "diataxis-adjudications-status/1", 2, 2_000_000_000
+_REPARSE_TAGS, _IS_POSIX = (0xA0000003, 0xA000000C), os.name != "nt"
+_GLOB_TOK_RE, _GLOB_MAP = re.compile(r"\*\*/|\*\*|\*|\?|."), {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
 _COUNT_KEYS = ("code_blocks", "shell_blocks", "ordered_steps", "table_count", "imperative_lines", "link_bullets")
 _ZERO_COUNTS = {k: 0 for k in _COUNT_KEYS}
 
@@ -46,11 +47,6 @@ def load_reference(name: str) -> str:
     if filename is None:
         raise ValueError(f"Unknown Diátaxis reference {name!r}; expected one of {sorted(_REF_FILES)}")
     return (_REF_DIR / filename).read_bytes().decode("utf-8")
-
-def _split_lines(text: str) -> list[str]:
-    if not text: return []
-    if "\r" in text: text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
 
 def _is_reparse(path: Any, st: os.stat_result | None = None) -> bool:
     if hasattr(path, "is_junction") and path.is_junction(): return True
@@ -69,7 +65,13 @@ def _in_root_no_reparse(root_path: Path, cand: Path) -> Path | None:
     try: return rel if cur.resolve().is_relative_to(root_path) else None
     except OSError: return None
 
-def _scan_dir(dpath: str, prefix: str, skip: frozenset[str] | set[str], seen: set[tuple[int, int]], stack: list[tuple[str, str]], out: list[tuple[str, str, int, int]]) -> None:
+def _compile_globs(globs: Iterable[str]) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile("^" + _GLOB_TOK_RE.sub(lambda m: _GLOB_MAP.get(m.group(0), re.escape(m.group(0))), re.sub(r"^(?:\./)+", "", p.replace("\\", "/").lstrip("/"))) + "$") for p in globs)
+
+def _matches_file(rel: str, name: str, pats: tuple[re.Pattern[str], ...] | None) -> bool:
+    return name.lower().endswith((".md", ".mdx")) if pats is None else any(p.match(rel) for p in pats)
+
+def _scan_dir(dpath: str, prefix: str, skip: frozenset[str] | set[str], seen: set[tuple[int, int]], stack: list[tuple[str, str]], out: list[tuple[str, str, int, int, int]], pats: tuple[re.Pattern[str], ...] | None) -> None:
     try: it = os.scandir(dpath)
     except OSError: return
     with it as entries:
@@ -78,31 +80,24 @@ def _scan_dir(dpath: str, prefix: str, skip: frozenset[str] | set[str], seen: se
             except OSError: continue
             if _is_reparse(entry, st): continue
             name = entry.name
-            if not stat.S_ISDIR(st.st_mode):
-                if name.lower().endswith((".md", ".mdx")): out.append((f"{prefix}{name}", entry.path, st.st_mtime_ns, st.st_size))
-                continue
-            key = (st.st_dev, st.st_ino)
-            if name in skip or (st.st_ino and key in seen): continue
-            seen.add(key); stack.append((entry.path, f"{prefix}{name}/"))
+            if stat.S_ISDIR(st.st_mode):
+                key = (st.st_dev, st.st_ino)
+                if name not in skip and (not st.st_ino or key not in seen):
+                    seen.add(key); stack.append((entry.path, f"{prefix}{name}/"))
+            elif stat.S_ISREG(st.st_mode) and _matches_file(f"{prefix}{name}", name, pats):
+                out.append((f"{prefix}{name}", entry.path, st.st_mtime_ns, st.st_size, st.st_ctime_ns if _IS_POSIX else 0))
 
-def _walk_md(root_str: str, skip: frozenset[str] | set[str]) -> list[tuple[str, str, int, int]]:
+def _walk_tree(root_str: str, skip: frozenset[str] | set[str], pats: tuple[re.Pattern[str], ...] | None = None) -> list[tuple[str, str, int, int, int]]:
     seen: set[tuple[int, int]] = set()
     with contextlib.suppress(OSError):
         rst = os.stat(root_str)
         if rst.st_ino: seen.add((rst.st_dev, rst.st_ino))
     out, stack = [], [(root_str, "")]
-    while stack: _scan_dir(*stack.pop(), skip, seen, stack, out)
+    while stack: _scan_dir(*stack.pop(), skip, seen, stack, out, pats)
     out.sort(); return out
 
 def scan_docs(root: str | os.PathLike[str], globs: Iterable[str] | None = None, *, skip_dirs: Iterable[str] = DEFAULT_SKIP_DIRS) -> list[str]:
-    skip = set(skip_dirs)
-    if globs is None: return [rel for rel, *_ in _walk_md(os.path.abspath(root), skip)]
-    root_path, found = Path(root).resolve(), set()
-    for pattern in globs:
-        for cand in root_path.glob(pattern):
-            rel = _in_root_no_reparse(root_path, cand)
-            if rel is not None and cand.is_file() and not any(part in skip for part in rel.parts[:-1]): found.add(rel.as_posix())
-    return sorted(found)
+    return [rel for rel, *_ in _walk_tree(os.path.abspath(root), set(skip_dirs), None if globs is None else _compile_globs(globs))]
 
 def _match_fence(line: str) -> tuple[str, str] | None:
     s = line.lstrip(" ")
@@ -161,7 +156,7 @@ def _scan_lines(lines: list[str], split_sections: bool) -> tuple[list[dict[str, 
     return buckets, headings
 
 def _parse_full(text: str, *, path: str | None = None, include_text: bool = True, need_sections: bool = True, need_doc: bool = True) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
-    lines = _split_lines(text[1:] if text.startswith("\ufeff") else text)
+    lines = _split_lines(text)
     if not lines: return [], _score_signals(0, [], [], _ZERO_COUNTS, path), 0
     buckets, headings = _scan_lines(lines, split_sections=need_sections)
     if not need_sections: return [], _score_signals(len(lines), headings, buckets[0]["prose"], buckets[0], path), len(lines)
@@ -182,35 +177,23 @@ def parse_markdown(text: str, *, path: str | None = None) -> tuple[list[dict[str
 def markdown_sections(text: str) -> list[dict[str, Any]]: return parse_markdown(text)[0]
 def diataxis_signals(text: str, *, path: str | None = None) -> dict[str, Any]: return _parse_full(text, path=path, include_text=False, need_sections=False)[1]
 
-def _code_sig(code: Any, h: Any) -> None:
-    h.update(code.co_code); h.update(repr(code.co_names).encode())
-    for c in code.co_consts:
-        _code_sig(c, h) if hasattr(c, "co_code") else h.update(repr(c).encode())
-
-def _compute_parser_sig() -> str:
-    h = hashlib.sha256(b"dj-parser/3")
-    for fn in (_split_lines, _match_fence, _score_signals, _step_fence, _scan_prose, _scan_lines, _parse_full):
-        _code_sig(fn.__code__, h)
-    for p in (_HEADING_RE, _CLOSE_HASH_RE, _ORDERED_STEP_RE, _SLUG_RE, _TABLE_SEP_RE, _LINK_ITEM_RE, _TUTORIAL_CUE_RE, _HOWTO_HEADING_RE, _REFERENCE_HEADING_RE, _EXPLANATION_CUE_RE, _FIRST_PERSON_OPINION_RE, _IMPERATIVE_CMD_RE, *(q for _, q in _QUADRANT_HEADING_PATTERNS)):
-        h.update(f"{p.pattern}:{p.flags}|".encode())
-    h.update(repr((sorted(_IMP_STARTS), _SHELL_TOKENS, sorted(_EDGE_CASE_NAMES.items()), _COUNT_KEYS)).encode())
-    return h.hexdigest()[:12]
-
-_PARSER_SIG = _compute_parser_sig()
-
 def _copy_signals(sig: Mapping[str, Any]) -> dict[str, Any]:
     return {**sig, **{k: list(sig[k]) for k in ("headings", "explicit_quadrant_headings") if k in sig}}
 
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+    try: tmp.write_text(text, encoding="utf-8"); os.replace(tmp, path)
     finally:
-        with contextlib.suppress(OSError):
-            tmp.unlink()
+        with contextlib.suppress(OSError): tmp.unlink()
 
+_ENTRY_INTS, _SEC_INTS = ("mtime_ns", "size", "ts_ns", "line_count"), ("level", "line", "end_line")
+def _valid_sec(s: Any) -> bool:
+    return isinstance(s, dict) and isinstance(s.get("key"), str) and isinstance(s.get("heading"), str) and isinstance(s.get("signals"), dict) and all(type(s.get(k)) is int for k in _SEC_INTS)
+def _valid_cache_entry(v: Any) -> bool:
+    if not isinstance(v, dict) or not isinstance(v.get("sha256"), str) or not isinstance(v.get("signals"), dict) or not isinstance(v.get("sections"), list): return False
+    if _IS_POSIX and type(v.get("ctime_ns")) is not int: return False
+    return all(type(v.get(k)) is int for k in _ENTRY_INTS) and all(_valid_sec(s) for s in v["sections"])
 class DocCache:
     """Portable verifying-trace cache keyed by rel_posix with racy-git guard + self-tracking parser hash."""
     def __init__(self, path: str | os.PathLike[str] | None = None) -> None:
@@ -219,76 +202,88 @@ class DocCache:
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and data.get("version") == _CACHE_VERSION and data.get("parser") == _PARSER_SIG and isinstance(data.get("entries"), dict):
-                    self.entries = data["entries"]
+                    self.entries = {k: v for k, v in data["entries"].items() if isinstance(k, str) and _valid_cache_entry(v)}
             except (OSError, ValueError):
                 self.entries = {}
-    def get(self, rel_posix: str, mtime_ns: int, size: int, *, sha: str | None = None) -> dict[str, Any] | None:
+    def get(self, rel_posix: str, mtime_ns: int, size: int, *, sha: str | None = None, ctime_ns: int = 0) -> dict[str, Any] | None:
         entry = self.entries.get(rel_posix)
-        if entry is None: return None
+        if not isinstance(entry, dict): return None
         if sha is not None:
             if entry.get("sha256") != sha: return None
             self.hits += 1; return entry
         ts = entry.get("ts_ns")
-        if entry.get("mtime_ns") != mtime_ns or entry.get("size") != size or not isinstance(ts, int) or mtime_ns >= ts - _RACY_NS:
+        if entry.get("mtime_ns") != mtime_ns or entry.get("size") != size or type(ts) is not int or mtime_ns >= ts - _RACY_NS:
             return None
+        if _IS_POSIX and (entry.get("ctime_ns") != ctime_ns or ctime_ns >= ts - _RACY_NS): return None
         self.hits += 1; return entry
     def put(self, rel_posix: str, entry: dict[str, Any]) -> None:
         self.misses += 1; self.entries[rel_posix] = entry
     def prune(self, live_keys: set[str]) -> None:
         for stale in [k for k in self.entries if k not in live_keys]: del self.entries[stale]
     def save(self) -> None:
-        if self.path is not None:
-            _atomic_write(self.path, json.dumps({"version": _CACHE_VERSION, "parser": _PARSER_SIG, "entries": self.entries}, separators=(",", ":"), ensure_ascii=False))
+        if self.path is not None: _atomic_write(self.path, json.dumps({"version": _CACHE_VERSION, "parser": _PARSER_SIG, "entries": self.entries}, separators=(",", ":"), ensure_ascii=False))
 
-def _collect_entries(root: str | os.PathLike[str], paths: Iterable[str] | None, globs: Iterable[str] | None) -> tuple[list[tuple[str, str, int, int]], bool]:
-    if paths is None and globs is None:
-        return _walk_md(os.path.abspath(root), DEFAULT_SKIP_DIRS), True
+def _collect_entries(root: str | os.PathLike[str], paths: Iterable[str] | None, globs: Iterable[str] | None) -> tuple[list[tuple[str, str, int, int, int]], bool]:
+    if paths is None: return _walk_tree(os.path.abspath(root), DEFAULT_SKIP_DIRS, None if globs is None else _compile_globs(globs)), globs is None
     root_path, out = Path(root).resolve(), []
-    for rel in (list(paths) if paths is not None else scan_docs(root_path, globs=globs)):
-        rel_posix = Path(rel).as_posix()
-        cand = root_path / rel_posix
-        if _in_root_no_reparse(root_path, cand) is None:
-            raise ValueError(f"path escapes root or crosses symlink/junction: {rel!r}")
-        full = cand.resolve(); st = os.stat(full); out.append((rel_posix, str(full), st.st_mtime_ns, st.st_size))
+    for rel in paths:
+        rel_posix = Path(rel).as_posix(); cand = root_path / rel_posix
+        if _in_root_no_reparse(root_path, cand) is None: raise ValueError(f"path escapes root or crosses symlink/junction: {rel!r}")
+        full = cand.resolve(); st = os.stat(full); out.append((rel_posix, str(full), st.st_mtime_ns, st.st_size, st.st_ctime_ns if _IS_POSIX else 0))
     return out, False
 
-def _read_and_parse(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cache: DocCache | None, granularity: str, include_text: bool, *, raw: bytes | None = None, sha: str | None = None) -> tuple[dict[str, Any], str | None, list[str] | None]:
+def _read_and_parse(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cache: DocCache | None, granularity: str, include_text: bool, *, raw: bytes | None = None, sha: str | None = None, ctime_ns: int = 0) -> tuple[dict[str, Any], str | None, list[str] | None]:
     raw = Path(abs_path).read_bytes() if raw is None else raw
     sha = hashlib.sha256(raw).hexdigest() if sha is None else sha
     text = raw.decode("utf-8")
     need_secs, need_doc = (cache is not None or granularity == "section"), (cache is not None or granularity == "document")
     secs, doc_sig, line_count = _parse_full(text, path=rel_posix, include_text=include_text and need_secs, need_sections=need_secs, need_doc=need_doc)
-    entry = {"mtime_ns": mtime_ns, "size": size, "ts_ns": time.time_ns(), "sha256": sha, "line_count": line_count, "signals": doc_sig, "sections": [{k: s[k] for k in ("key", "level", "heading", "line", "end_line", "signals")} for s in secs]}
+    entry = {"mtime_ns": mtime_ns, "size": size, "ctime_ns": ctime_ns, "ts_ns": time.time_ns(), "sha256": sha, "line_count": line_count, "signals": doc_sig, "sections": [{k: s[k] for k in ("key", "level", "heading", "line", "end_line", "signals")} for s in secs]}
     if cache is not None: cache.put(rel_posix, entry)
     return entry, (text if include_text else None), ([s["text"] for s in secs] if (include_text and need_secs) else None)
 
-def _check_racy(cache: DocCache, rel_posix: str, abs_path: str, mtime_ns: int, size: int) -> tuple[dict[str, Any] | None, bytes | None, str | None]:
+def _check_racy(cache: DocCache, rel_posix: str, abs_path: str, mtime_ns: int, size: int, ctime_ns: int = 0) -> tuple[dict[str, Any] | None, bytes | None, str | None]:
     ent = cache.entries.get(rel_posix)
-    if ent is None or ent.get("mtime_ns") != mtime_ns or ent.get("size") != size:
-        return None, None, None
+    if not isinstance(ent, dict) or ent.get("mtime_ns") != mtime_ns or ent.get("size") != size: return None, None, None
     raw = Path(abs_path).read_bytes(); sha = hashlib.sha256(raw).hexdigest()
-    if ent.get("sha256") != sha:
-        return None, raw, sha
-    cache.hits += 1
-    now = time.time_ns()
-    if now - mtime_ns >= _RACY_NS: ent["ts_ns"] = now
+    if ent.get("sha256") != sha: return None, raw, sha
+    cache.hits += 1; now = time.time_ns()
+    if now - mtime_ns >= _RACY_NS and (not _IS_POSIX or now - ctime_ns >= _RACY_NS):
+        ent["ts_ns"] = now
+        if _IS_POSIX: ent["ctime_ns"] = ctime_ns
     return ent, None, None
-
-def _load_entry(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cache: DocCache | None, granularity: str, include_text: bool) -> tuple[dict[str, Any], str | None, list[str] | None, list[str] | None]:
+def _load_entry(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cache: DocCache | None, granularity: str, include_text: bool, ctime_ns: int = 0) -> tuple[dict[str, Any], str | None, list[str] | None, list[str] | None]:
     raw, sha = None, None
     if include_text:
         raw = Path(abs_path).read_bytes(); sha = hashlib.sha256(raw).hexdigest()
         cached = cache.get(rel_posix, mtime_ns, size, sha=sha) if cache is not None else None
         if cached is not None:
             text = raw.decode("utf-8")
-            return cached, text, (_split_lines(text[1:] if text.startswith("\ufeff") else text) if granularity == "section" else None), None
+            return cached, text, (_split_lines(text) if granularity == "section" else None), None
     elif cache is not None:
-        cached = cache.get(rel_posix, mtime_ns, size)
+        cached = cache.get(rel_posix, mtime_ns, size, ctime_ns=ctime_ns)
         if cached is not None: return cached, None, None, None
-        racy, raw, sha = _check_racy(cache, rel_posix, abs_path, mtime_ns, size)
+        racy, raw, sha = _check_racy(cache, rel_posix, abs_path, mtime_ns, size, ctime_ns)
         if racy is not None: return racy, None, None, None
-    entry, text, sec_texts = _read_and_parse(rel_posix, abs_path, mtime_ns, size, cache, granularity, include_text, raw=raw, sha=sha)
+    entry, text, sec_texts = _read_and_parse(rel_posix, abs_path, mtime_ns, size, cache, granularity, include_text, raw=raw, sha=sha, ctime_ns=ctime_ns)
     return entry, text, None, sec_texts
+
+def _code_sig(code: Any, h: Any) -> None:
+    h.update(code.co_code); h.update(repr(code.co_names).encode())
+    for c in code.co_consts:
+        if hasattr(c, "co_code"): _code_sig(c, h)
+        elif isinstance(c, (set, frozenset)): h.update(repr(sorted(map(repr, c))).encode())
+        else: h.update(repr(c).encode())
+
+def _compute_parser_sig() -> str:
+    h = hashlib.sha256(b"dj-parser/4")
+    for fn in (_split_lines, _match_fence, _score_signals, _step_fence, _scan_prose, _scan_lines, _parse_full, _read_and_parse, _load_entry): _code_sig(fn.__code__, h)
+    for p in (_HEADING_RE, _CLOSE_HASH_RE, _ORDERED_STEP_RE, _SLUG_RE, _TABLE_SEP_RE, _LINK_ITEM_RE, _TUTORIAL_CUE_RE, _HOWTO_HEADING_RE, _REFERENCE_HEADING_RE, _EXPLANATION_CUE_RE, _FIRST_PERSON_OPINION_RE, _IMPERATIVE_CMD_RE):
+        h.update(f"{p.pattern}:{p.flags}|".encode())
+    for q, p in _QUADRANT_HEADING_PATTERNS: h.update(f"{q}:{p.pattern}:{p.flags}|".encode())
+    h.update(repr((sorted(_IMP_STARTS), _SHELL_TOKENS, sorted(_EDGE_CASE_NAMES.items()), _COUNT_KEYS)).encode())
+    return h.hexdigest()[:12]
+_PARSER_SIG = _compute_parser_sig()
 
 def _emit_sections(units: dict[str, dict[str, Any]], rel_posix: str, entry: dict[str, Any], raw_lines: list[str] | None, sec_texts: list[str] | None, include_text: bool) -> None:
     secs, digest = entry["sections"], entry["sha256"]
@@ -306,8 +301,8 @@ def doc_units(root: str | os.PathLike[str], paths: Iterable[str] | None = None, 
     discovered, full_scan = _collect_entries(root, paths, globs)
     if cache is not None and full_scan: cache.prune({rel for rel, *_ in discovered})
     units: dict[str, dict[str, Any]] = {}
-    for rel_posix, abs_path, mtime_ns, size in discovered:
-        entry, text, raw_lines, sec_texts = _load_entry(rel_posix, abs_path, mtime_ns, size, cache, granularity, include_text)
+    for rel_posix, abs_path, mtime_ns, size, ctime_ns in discovered:
+        entry, text, raw_lines, sec_texts = _load_entry(rel_posix, abs_path, mtime_ns, size, cache, granularity, include_text, ctime_ns)
         if granularity == "section": _emit_sections(units, rel_posix, entry, raw_lines, sec_texts, include_text); continue
         units[rel_posix] = {"file": rel_posix, "line": 1, "end_line": max(1, entry["line_count"]), "heading": os.path.basename(rel_posix), "sha256": entry["sha256"], "signals": _copy_signals(entry["signals"]), **({"text": text or ""} if include_text else {})}
     return units

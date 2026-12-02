@@ -458,6 +458,197 @@ class TestDiataxisProperties(unittest.TestCase):
             if sys.platform == "win32":
                 self.assertEqual(os.stat(ev_root / "ro.json").st_mode & stat.S_IWRITE, 0)
 
+    def test_r3_regressions_and_mutant_killers(self) -> None:
+        import contextlib, io, subprocess, time, types
+        from unittest.mock import patch
+
+        # CL-R2-08: ONE canonical BOM-stripping splitter shared by jevify and diataxis_jevify
+        self.assertIs(dj._split_lines, jv_mod._jv_split_lines)
+        self.assertEqual(dj._split_lines("\ufeff# Title\r\nalpha\u2028beta\r\n"), ["# Title", "alpha\u2028beta"])
+
+        # GPT-R2-07 & mutant-3: quadrant label edit AND regex flag drop both invalidate _PARSER_SIG
+        src_path = SKILL_DIR / "diataxis_jevify.py"
+        src_text = src_path.read_text(encoding="utf-8")
+        for old, new in (
+            ('_QUADRANT_HEADING_PATTERNS = (("tutorial", re.compile', '_QUADRANT_HEADING_PATTERNS = (("how_to", re.compile'),
+            ("_TUTORIAL_CUE_RE = re.compile(r\"\\b(in this tutorial|we will|we'll|you'll notice|you will see|let's build|let's create|step\\s+1)\\b\", re.I)",
+             "_TUTORIAL_CUE_RE = re.compile(r\"\\b(in this tutorial|we will|we'll|you'll notice|you will see|let's build|let's create|step\\s+1)\\b\")"),
+        ):
+            self.assertEqual(src_text.count(old), 1)
+            mod = types.ModuleType("_dj_r3_sig")
+            mod.__file__ = str(src_path)
+            with contextlib.redirect_stdout(io.StringIO()):
+                exec(compile(src_text.replace(old, new, 1), str(src_path), "exec"), mod.__dict__)
+            self.assertNotEqual(mod._PARSER_SIG, dj._PARSER_SIG)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # GPT-R2-02: jv._cite reads once (atomic editor save never mixes old sha with new quote)
+            tfile = root / "race.md"
+            initial, edited = b"# Before\n", b"# After!\n"
+            tfile.write_bytes(initial)
+            units = dj.doc_units(root, ["race.md"])
+            Q = dj.compass_rubric()
+            with contextlib.redirect_stdout(io.StringIO()):
+                manifest = jv.extraction(units, jv.states(units, dj.render_doc_state), root=root)
+            real_cite, real_read, replaced = jv._cite, Path.read_bytes, []
+            def read_then_save(p):
+                raw = real_read(p)
+                if p == tfile and not replaced:
+                    tmp_p = root / "race.editor-tmp"
+                    tmp_p.write_bytes(edited)
+                    tmp_p.replace(tfile)
+                    replaced.append(True)
+                return raw
+            def cite_interleaved(*a, **k):
+                with patch.object(Path, "read_bytes", read_then_save):
+                    return real_cite(*a, **k)
+            rdir = str(root / "rev-race")
+            with contextlib.redirect_stdout(io.StringIO()), patch.object(jv, "_cite", side_effect=cite_interleaved):
+                jv.review_queue(rdir, manifest, {"one": {"unit": "race.md", "claim": "Before"}},
+                                Q=Q, policy=dj.default_policy(Q), root=str(root))
+                item, = jv.review_items(rdir, Q=Q)
+            self.assertTrue(replaced)
+            self.assertEqual(item["excerpt"]["file_sha256"], hashlib.sha256(initial).hexdigest())
+            self.assertEqual(item["excerpt"]["quote"], "# Before")
+
+            # CL-R2-08 end-to-end: BOM file section text_sha256 matches ledger quote text_sha256
+            bom_root = root / "bom"
+            bom_root.mkdir()
+            (bom_root / "m.md").write_bytes("\ufeff# Title\nalpha\n## API Reference\n| K | V |\n".encode("utf-8"))
+            b_units = dj.doc_units(bom_root, granularity="section")
+            with contextlib.redirect_stdout(io.StringIO()):
+                b_states = jv.states(b_units, dj.render_doc_state)
+                b_man = jv.extraction(b_units, b_states, root=bom_root)
+                mk = lambda v: {"type": "choice", "choice": v, "confidence": 0.9, "probabilities": {v: 0.9}}
+                b_rows = jv.adopt({u: {"axis_content": mk("cognition"), "axis_context": mk("application"), "quadrant": mk("reference")} for u in b_units}, b_states, Q, extraction=b_man)
+                b_inbox = bom_root / "inbox"
+                dj.open_review_inbox(b_inbox, b_man, b_rows, Q=Q, policy=dj.default_policy(Q), question="quadrant", root=bom_root)
+                asked = jv.review_questions(str(b_inbox), Q=Q, root=str(bom_root), limit=5)
+                jv.adjudicate(str(b_inbox), [{"item": i, "fingerprint": b["fingerprint"], "view": b["view"], "verdict": "confirmed", "evidence": [b["citation"]], "note": "ok"} for i, b in asked["bindings"].items()], Q=Q, reviewer={"kind": "human", "id": "pbt"}, root=str(bom_root))
+                b_out = bom_root / "ledger.json"
+                dj.export_adjudications(b_inbox, b_out, Q=Q, root=bom_root)
+            for entry in json.loads(b_out.read_text(encoding="utf-8"))["entries"]:
+                u = b_units[entry["unit"]]
+                for c in entry["cited"]:
+                    self.assertEqual(c["text_sha256"], hashlib.sha256(u["text"].encode("utf-8")).hexdigest())
+
+            # CL-R2-10: corrupt cache entries ("garbage" string & missing "sections") recover cleanly
+            c_root = root / "corrupt"
+            c_root.mkdir()
+            (c_root / "a.md").write_text("# A\n\nbody\n", encoding="utf-8")
+            (c_root / "b.md").write_text("# B\n", encoding="utf-8")
+            cp = root / "corrupt-cache.json"
+            cc = dj.DocCache(cp)
+            dj.doc_units(c_root, cache=cc, include_text=False)
+            cc.save()
+            blob = json.loads(cp.read_text(encoding="utf-8"))
+            blob["entries"]["a.md"] = "garbage"
+            blob["entries"]["b.md"].pop("sections")
+            cp.write_text(json.dumps(blob), encoding="utf-8")
+            self.assertEqual(sorted(dj.doc_units(c_root, cache=dj.DocCache(cp), include_text=False)), ["a.md", "b.md"])
+            self.assertEqual(len(dj.doc_units(c_root, cache=dj.DocCache(cp), include_text=False, granularity="section")), 2)
+
+            # CL-R2-03 & mutants 1, 2, 5: 2s racy window, racy hit promotion, include_text sha, POSIX ctime_ns
+            self.assertGreaterEqual(dj._RACY_NS, 2_000_000_000)
+            r_root = root / "racy"
+            r_root.mkdir()
+            rdoc = r_root / "a.md"
+            doc_a, doc_b = b"# How to AAAA\n\n1. Run it.\n", b"# Why is BBBB\n\n1. Run it.\n"
+            rdoc.write_bytes(doc_a)
+            half_s_ago = time.time_ns() - 500_000_000
+            os.utime(rdoc, ns=(half_s_ago, half_s_ago))
+            rcp = root / "racy-cache.json"
+            rc1 = dj.DocCache(rcp)
+            dj.doc_units(r_root, cache=rc1, include_text=False)
+            rc1.save()
+            # Mutant-5 killer: unchanged racy file re-hashes to a cache hit (not a forced miss)
+            rc_hit = dj.DocCache(rcp)
+            dj.doc_units(r_root, cache=rc_hit, include_text=False)
+            self.assertEqual((rc_hit.hits, rc_hit.misses), (1, 0))
+            # Mutant-1 killer: same-size same-mtime edit inside 2s window caught on include_text=False
+            rdoc.write_bytes(doc_b)
+            os.utime(rdoc, ns=(half_s_ago, half_s_ago))
+            u_racy = dj.doc_units(r_root, cache=dj.DocCache(rcp), include_text=False)["a.md"]
+            self.assertEqual(u_racy["signals"]["headings"], ["Why is BBBB"])
+            # Mutant-2 killer: include_text=True checks SHA even on old non-racy file with matching stat
+            old_ns = time.time_ns() - 100_000_000_000
+            rdoc.write_bytes(doc_a)
+            os.utime(rdoc, ns=(old_ns, old_ns))
+            rc_txt = dj.DocCache(None)
+            dj.doc_units(r_root, cache=rc_txt, include_text=True)
+            rc_txt.entries["a.md"]["ts_ns"] = time.time_ns() - 50_000_000_000
+            rdoc.write_bytes(doc_b)
+            os.utime(rdoc, ns=(old_ns, old_ns))
+            if os.name != "nt":
+                rc_txt.entries["a.md"]["ctime_ns"] = rdoc.stat().st_ctime_ns
+            u_txt = dj.doc_units(r_root, cache=rc_txt, include_text=True)["a.md"]
+            self.assertEqual(u_txt["signals"]["headings"], ["Why is BBBB"])
+            # POSIX ctime_ns guard catches cp -p / preserved-mtime edit even outside 2s window
+            if os.name != "nt":
+                rdoc.write_bytes(doc_a)
+                os.utime(rdoc, ns=(old_ns, old_ns))
+                rc_p = dj.DocCache(None)
+                dj.doc_units(r_root, cache=rc_p, include_text=False)
+                rc_p.entries["a.md"]["ts_ns"] = time.time_ns() - 50_000_000_000
+                rc_p.entries["a.md"]["ctime_ns"] -= 10_000_000_000
+                rdoc.write_bytes(doc_b)
+                os.utime(rdoc, ns=(old_ns, old_ns))
+                u_pos = dj.doc_units(r_root, cache=rc_p, include_text=False)["a.md"]
+                self.assertEqual(u_pos["signals"]["headings"], ["Why is BBBB"])
+
+            # CL-R2-04: Windows _publish never unlinks an external victim on post-link escape
+            ev_root, outside = root / "ev_r3", root / "outside_r3"
+            (ev_root / "sub").mkdir(parents=True)
+            outside.mkdir()
+            victim = outside / "artifact.json"
+            victim.write_bytes(b"precious")
+            with patch.object(ev, "_HAS_DIR_FD", False), patch.object(ev, "_verify_fd_path", side_effect=[(ev_root / "sub" / ".pending-x", True), (victim, False)]):
+                with self.assertRaises(ValueError):
+                    ev._publish(ev_root, "sub/artifact.json", b'{"ok":1}')
+            self.assertTrue(victim.exists())
+            self.assertEqual(victim.read_bytes(), b"precious")
+
+            # CLAUDE-R2-02 & mutant-4: walker-based globs skip external junctions & 2-loop junctions in <1s
+            import threading
+            g_root = root / "glob_loop"
+            (g_root / "docs").mkdir(parents=True)
+            (g_root / "a.md").write_text("# A\n", encoding="utf-8")
+            (g_root / "docs" / "b.md").write_text("# B\n", encoding="utf-8")
+            ext_dir = root / "ext_docs"
+            ext_dir.mkdir()
+            (ext_dir / "secret.md").write_text("# Secret\n", encoding="utf-8")
+            jlinks = []
+            def _mklink(lk: Path, tgt: Path) -> None:
+                if sys.platform == "win32":
+                    subprocess.run(["cmd", "/c", "mklink", "/J", str(lk), str(tgt)], check=True, capture_output=True)
+                else:
+                    os.symlink(tgt, lk)
+                jlinks.append(lk)
+            try:
+                _mklink(g_root / "ext", ext_dir)
+                self.assertEqual(dj.scan_docs(g_root), ["a.md", "docs/b.md"])
+                self.assertEqual(dj.scan_docs(g_root, globs=["**/*.md"]), ["a.md", "docs/b.md"])
+                _mklink(g_root / "loop1", g_root)
+                _mklink(g_root / "docs" / "loop2", g_root)
+                res: dict[str, object] = {}
+                def _run_glob() -> None:
+                    res["all"] = dj.scan_docs(g_root, globs=["**/*.md"])
+                    res["sub"] = sorted(dj.doc_units(g_root, globs=["docs/*.md"], include_text=False))
+                th = threading.Thread(target=_run_glob, daemon=True)
+                th.start()
+                th.join(3.0)
+                self.assertFalse(th.is_alive(), "scan_docs(globs=...) hung on junction/symlink loops")
+                self.assertEqual(res.get("all"), ["a.md", "docs/b.md"])
+                self.assertEqual(res.get("sub"), ["docs/b.md"])
+            finally:
+                for lk in jlinks:
+                    if sys.platform == "win32":
+                        subprocess.run(["cmd", "/c", "rmdir", str(lk)], capture_output=True)
+                    elif lk.is_symlink():
+                        lk.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

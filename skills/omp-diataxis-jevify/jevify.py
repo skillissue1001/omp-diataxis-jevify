@@ -45,7 +45,9 @@ def _jv_module(name):
     return _JV_MODULES[name]
 
 def _jv_split_lines(text):
-    """Split on LF/CRLF/CR only (never U+2028/U+2029/VT/FF/NEL) to match diataxis_jevify."""
+    """Split on LF/CRLF/CR only (stripping leading UTF-8 BOM, never U+2028/U+2029/VT/FF/NEL)."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
     if not text:
         return []
     if "\r" in text:
@@ -1355,9 +1357,13 @@ class jv:
             raise ValueError(f"invalid 1-based evidence span for {rel}: {start}-{end}")
         if end - start + 1 > cls.MAX_EVIDENCE_LINES:
             raise ValueError(f"evidence exceeds {cls.MAX_EVIDENCE_LINES} lines: {rel}:{start}-{end}")
-        if cls._file_sha256(root_path, rel) != snapshot[rel]:
+        src = cls._source_path(root_path, rel)
+        if not src.is_file():
             raise ValueError(f"source changed since extraction: {rel}")
-        lines = _jv_split_lines(cls._source_path(root_path, rel).read_bytes().decode("utf-8"))
+        raw = src.read_bytes()
+        if _jv_hashlib.sha256(raw).hexdigest() != snapshot[rel]:
+            raise ValueError(f"source changed since extraction: {rel}")
+        lines = _jv_split_lines(raw.decode("utf-8"))
         if end > len(lines):
             raise ValueError(f"evidence span exceeds file: {rel}:{start}-{end}")
         quote = "\n".join(lines[start - 1:end])

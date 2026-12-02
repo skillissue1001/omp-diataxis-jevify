@@ -294,8 +294,6 @@ def _publish(root, relative, data):
                 finally:
                     os.close(vfd)
                 if not ok:
-                    with contextlib.suppress(OSError):
-                        os.unlink(actual_target)
                     raise ValueError(f"path escapes its declared root: {relative}")
                 os.chmod(target, stat.S_IREAD)
             finally:
