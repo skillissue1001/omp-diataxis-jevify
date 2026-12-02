@@ -1,6 +1,6 @@
 """Diátaxis-rubric-oriented helper layered on omp-jevify (jv)."""
 from __future__ import annotations
-import contextlib, hashlib, io, json, math, os, re, stat, sys
+import contextlib, hashlib, io, json, math, os, re, secrets, stat, sys, threading, time
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping
 
@@ -17,8 +17,9 @@ QUADRANTS: tuple[str, ...] = ("tutorial", "how_to", "reference", "explanation")
 ANTI_PATTERNS: tuple[str, ...] = ("tutorial_with_explanation", "how_to_that_teaches", "reference_with_narrative", "explanation_with_procedures", "mixed_mode", "wrong_quadrant")
 DEFAULT_SKIP_DIRS: frozenset[str] = frozenset({".git", ".hg", ".svn", "node_modules", "target", "dist", "build", ".venv", "venv", "__pycache__", ".jevify-evidence", "vendor"})
 
-_HEADING_RE, _ORDERED_STEP_RE, _SLUG_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$"), re.compile(r"^\d+[.)]\s+\S"), re.compile(r"[^a-z0-9]+")
-_TABLE_SEP_RE, _LINK_ITEM_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"), re.compile(r"^[-*]\s+\[.+?\]\(.+?\)")
+_HEADING_RE, _CLOSE_HASH_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$"), re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
+_ORDERED_STEP_RE, _SLUG_RE = re.compile(r"^\d+[.)]\s+\S"), re.compile(r"[^a-z0-9]+")
+_TABLE_SEP_RE, _LINK_ITEM_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$"), re.compile(r"^\s*[-*+]\s+\[[^\]\n]+\]\([^)\n]+\)")
 _TUTORIAL_CUE_RE = re.compile(r"\b(in this tutorial|we will|we'll|you'll notice|you will see|let's build|let's create|step\s+1)\b", re.I)
 _HOWTO_HEADING_RE = re.compile(r"^(how to|configuring|deploying|installing|migrating|rotating|setting up|troubleshooting|enabling|disabling)\b", re.I)
 _REFERENCE_HEADING_RE = re.compile(r"\b(api|reference|options|parameters|flags|schema|endpoints|configuration options|cli|environment variables|error codes|return value)\b", re.I)
@@ -29,8 +30,8 @@ _QUADRANT_HEADING_PATTERNS = (("tutorial", re.compile(r"\b(tutorial|getting star
 _IMP_STARTS, _SHELL_TOKENS = frozenset("reicasdotp"), ("sh", "bash", "zsh", "shell", "console")
 _EDGE_CASE_NAMES = {"readme.md": "readme_index", "faq.md": "faq_mixed_risk", "getting-started.md": "getting_started_mixed_risk", "getting_started.md": "getting_started_mixed_risk", "quickstart.md": "getting_started_mixed_risk", "troubleshooting.md": "troubleshooting_howto_or_explanation"}
 _REF_FILES = {"quadrants": "quadrants.md", "compass": "compass.md", "anti-patterns": "anti-patterns.md", "antipatterns": "anti-patterns.md"}
-_LEDGER_SCHEMA, _STATUS_SCHEMA, _CACHE_VERSION = "diataxis-adjudications/1", "diataxis-adjudications-status/1", 2
-_PARSER_SIG = hashlib.sha256(b"diataxis-jevify-parser/2:cm45:canonical-lines:sec-signals").hexdigest()[:12]
+_LEDGER_SCHEMA, _STATUS_SCHEMA, _CACHE_VERSION, _RACY_NS = "diataxis-adjudications/1", "diataxis-adjudications-status/1", 2, 50_000_000
+_REPARSE_TAGS = (0xA0000003, 0xA000000C)
 _COUNT_KEYS = ("code_blocks", "shell_blocks", "ordered_steps", "table_count", "imperative_lines", "link_bullets")
 _ZERO_COUNTS = {k: 0 for k in _COUNT_KEYS}
 
@@ -47,54 +48,66 @@ def load_reference(name: str) -> str:
     return (_REF_DIR / filename).read_bytes().decode("utf-8")
 
 def _split_lines(text: str) -> list[str]:
-    if not text:
-        return []
-    if "\r" in text:
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not text: return []
+    if "\r" in text: text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
 
-def _scan_dir(dpath: str, prefix: str, skip: frozenset[str] | set[str], stack: list[tuple[str, str]], out: list[tuple[str, str, int, int]]) -> None:
-    with os.scandir(dpath) as entries:
+def _is_reparse(path: Any, st: os.stat_result | None = None) -> bool:
+    if hasattr(path, "is_junction") and path.is_junction(): return True
+    if st is None:
+        try: st = os.lstat(path)
+        except OSError: return False
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in _REPARSE_TAGS
+
+def _in_root_no_reparse(root_path: Path, cand: Path) -> Path | None:
+    try: rel = cand.relative_to(root_path)
+    except ValueError: return None
+    cur = root_path
+    for part in rel.parts:
+        cur = cur / part
+        if _is_reparse(cur): return None
+    try: return rel if cur.resolve().is_relative_to(root_path) else None
+    except OSError: return None
+
+def _scan_dir(dpath: str, prefix: str, skip: frozenset[str] | set[str], seen: set[tuple[int, int]], stack: list[tuple[str, str]], out: list[tuple[str, str, int, int]]) -> None:
+    try: it = os.scandir(dpath)
+    except OSError: return
+    with it as entries:
         for entry in entries:
-            st = entry.stat(follow_symlinks=False)
-            if stat.S_ISLNK(st.st_mode):
-                continue
+            try: st = entry.stat(follow_symlinks=False)
+            except OSError: continue
+            if _is_reparse(entry, st): continue
             name = entry.name
-            if stat.S_ISDIR(st.st_mode):
-                if name not in skip:
-                    stack.append((entry.path, f"{prefix}{name}/"))
+            if not stat.S_ISDIR(st.st_mode):
+                if name.lower().endswith((".md", ".mdx")): out.append((f"{prefix}{name}", entry.path, st.st_mtime_ns, st.st_size))
                 continue
-            if name.lower().endswith((".md", ".mdx")):
-                out.append((f"{prefix}{name}", entry.path, st.st_mtime_ns, st.st_size))
+            key = (st.st_dev, st.st_ino)
+            if name in skip or (st.st_ino and key in seen): continue
+            seen.add(key); stack.append((entry.path, f"{prefix}{name}/"))
 
 def _walk_md(root_str: str, skip: frozenset[str] | set[str]) -> list[tuple[str, str, int, int]]:
+    seen: set[tuple[int, int]] = set()
+    with contextlib.suppress(OSError):
+        rst = os.stat(root_str)
+        if rst.st_ino: seen.add((rst.st_dev, rst.st_ino))
     out, stack = [], [(root_str, "")]
-    while stack:
-        _scan_dir(*stack.pop(), skip, stack, out)
-    out.sort()
-    return out
+    while stack: _scan_dir(*stack.pop(), skip, seen, stack, out)
+    out.sort(); return out
 
 def scan_docs(root: str | os.PathLike[str], globs: Iterable[str] | None = None, *, skip_dirs: Iterable[str] = DEFAULT_SKIP_DIRS) -> list[str]:
     skip = set(skip_dirs)
-    if globs is None:
-        return [rel for rel, *_ in _walk_md(os.path.abspath(root), skip)]
+    if globs is None: return [rel for rel, *_ in _walk_md(os.path.abspath(root), skip)]
     root_path, found = Path(root).resolve(), set()
     for pattern in globs:
         for cand in root_path.glob(pattern):
-            if cand.is_symlink() or not cand.is_file():
-                continue
-            rel = cand.resolve().relative_to(root_path)
-            if not any(part in skip for part in rel.parts[:-1]):
-                found.add(rel.as_posix())
+            rel = _in_root_no_reparse(root_path, cand)
+            if rel is not None and cand.is_file() and not any(part in skip for part in rel.parts[:-1]): found.add(rel.as_posix())
     return sorted(found)
 
 def _match_fence(line: str) -> tuple[str, str] | None:
     s = line.lstrip(" ")
-    if len(line) - len(s) > 3 or not s or s[0] not in ("`", "~"):
-        return None
-    ch = s[0]
-    info = s.lstrip(ch)
-    n = len(s) - len(info)
+    if len(line) - len(s) > 3 or not s or s[0] not in ("`", "~"): return None
+    ch = s[0]; info = s.lstrip(ch); n = len(s) - len(info)
     return None if (n < 3 or (ch == "`" and "`" in info)) else (s[:n], info)
 
 def _score_signals(line_count: int, headings: list[str], prose_lines: list[str], counts: Mapping[str, int], path: str | None) -> dict[str, Any]:
@@ -114,23 +127,20 @@ def _score_signals(line_count: int, headings: list[str], prose_lines: list[str],
 
 def _step_fence(line: str, fence: str | None, cur: dict[str, Any]) -> tuple[bool, str | None]:
     fm = _match_fence(line) if (line and line[0] in (" ", "`", "~")) else None
-    if fm is None:
-        return False, fence
+    if fm is None: return False, fence
     marker, info = fm
     if fence is None:
-        cur["code_blocks"] += 1
-        cur["shell_blocks"] += int(any(tok in info.strip().lower() for tok in _SHELL_TOKENS))
+        cur["code_blocks"] += 1; cur["shell_blocks"] += int(any(tok in info.strip().lower() for tok in _SHELL_TOKENS))
         return True, marker
     return (True, None) if (fence[0] == marker[0] and len(marker) >= len(fence) and not info.strip()) else (True, fence)
 
 def _scan_prose(line: str, cur: dict[str, Any]) -> None:
     s = line.lstrip()
-    if not s:
-        return
+    if not s: return
     c0 = s[0]
     cur["ordered_steps"] += int("0" <= c0 <= "9" and bool(_ORDERED_STEP_RE.match(s)))
     cur["table_count"] += int(c0 in "|:-" and "|" in s and "---" in s and bool(_TABLE_SEP_RE.match(s)))
-    cur["link_bullets"] += int(c0 in "-*" and "](" in s and bool(_LINK_ITEM_RE.match(s)))
+    cur["link_bullets"] += int(c0 in "-*+" and "](" in s and bool(_LINK_ITEM_RE.match(s)))
     cur["imperative_lines"] += int(c0.lower() in _IMP_STARTS and bool(_IMPERATIVE_CMD_RE.match(s)))
     cur["prose"].append(line)
 
@@ -139,43 +149,30 @@ def _scan_lines(lines: list[str], split_sections: bool) -> tuple[list[dict[str, 
     cur: dict[str, Any] = {"start": 1, "end": 1, "level": 0, "heading": "(preamble)", "prose": [], **_ZERO_COUNTS}
     for idx, line in enumerate(lines, start=1):
         consumed, fence = _step_fence(line, fence, cur)
-        if consumed or fence is not None:
-            continue
-        hm = _HEADING_RE.match(line) if (line and line[0] == "#") else None
-        if hm is None:
-            _scan_prose(line, cur)
-            continue
-        title = hm.group(2).strip()
+        if consumed or fence is not None: continue
+        hm = _HEADING_RE.match(line) if (line and line[0] in (" ", "#")) else None
+        if hm is None: _scan_prose(line, cur); continue
+        title = _CLOSE_HASH_RE.sub("", (hm.group(2) or "").strip()).strip()
         headings.append(title)
         if split_sections:
-            if idx > 1:
-                cur["end"] = idx - 1
-                buckets.append(cur)
+            if idx > 1: cur["end"] = idx - 1; buckets.append(cur)
             cur = {"start": idx, "end": idx, "level": len(hm.group(1)), "heading": title, "prose": [], **_ZERO_COUNTS}
-    cur["end"] = len(lines)
-    buckets.append(cur)
+    cur["end"] = len(lines); buckets.append(cur)
     return buckets, headings
 
 def _parse_full(text: str, *, path: str | None = None, include_text: bool = True, need_sections: bool = True, need_doc: bool = True) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
-    lines = _split_lines(text)
-    if not lines:
-        return [], _score_signals(0, [], [], _ZERO_COUNTS, path), 0
+    lines = _split_lines(text[1:] if text.startswith("\ufeff") else text)
+    if not lines: return [], _score_signals(0, [], [], _ZERO_COUNTS, path), 0
     buckets, headings = _scan_lines(lines, split_sections=need_sections)
-    if not need_sections:
-        return [], _score_signals(len(lines), headings, buckets[0]["prose"], buckets[0], path), len(lines)
+    if not need_sections: return [], _score_signals(len(lines), headings, buckets[0]["prose"], buckets[0], path), len(lines)
     only_root, sections, all_prose, totals, h_idx = (len(buckets) == 1 and buckets[0]["level"] == 0), [], [], dict(_ZERO_COUNTS), 0
     for b in buckets:
-        if b["level"] == 0:
-            key, heading = ("L1", "(document root)") if only_root else ("L1-preamble", "(preamble)")
-        else:
-            h_idx, heading = h_idx + 1, b["heading"]
-            key = f"L{b['start']}-{(_SLUG_RE.sub('-', heading.lower()).strip('-') or f'h{h_idx}')[:40]}"
+        if b["level"] == 0: key, heading = ("L1", "(document root)") if only_root else ("L1-preamble", "(preamble)")
+        else: h_idx, heading = h_idx + 1, b["heading"]; key = f"L{b['start']}-{(_SLUG_RE.sub('-', heading.lower()).strip('-') or f'h{h_idx}')[:40]}"
         all_prose.extend(b["prose"])
-        for k in _COUNT_KEYS:
-            totals[k] += b[k]
+        for k in _COUNT_KEYS: totals[k] += b[k]
         sec = {"key": key, "level": b["level"], "heading": heading, "line": b["start"], "end_line": b["end"], "signals": _score_signals(b["end"] - b["start"] + 1, ([heading] if b["level"] > 0 else []), b["prose"], b, path)}
-        if include_text:
-            sec["text"] = "\n".join(lines[b["start"] - 1 : b["end"]])
+        if include_text: sec["text"] = "\n".join(lines[b["start"] - 1 : b["end"]])
         sections.append(sec)
     return sections, (_score_signals(len(lines), headings, all_prose, totals, path) if need_doc else {}), len(lines)
 
@@ -185,8 +182,37 @@ def parse_markdown(text: str, *, path: str | None = None) -> tuple[list[dict[str
 def markdown_sections(text: str) -> list[dict[str, Any]]: return parse_markdown(text)[0]
 def diataxis_signals(text: str, *, path: str | None = None) -> dict[str, Any]: return _parse_full(text, path=path, include_text=False, need_sections=False)[1]
 
+def _code_sig(code: Any, h: Any) -> None:
+    h.update(code.co_code); h.update(repr(code.co_names).encode())
+    for c in code.co_consts:
+        _code_sig(c, h) if hasattr(c, "co_code") else h.update(repr(c).encode())
+
+def _compute_parser_sig() -> str:
+    h = hashlib.sha256(b"dj-parser/3")
+    for fn in (_split_lines, _match_fence, _score_signals, _step_fence, _scan_prose, _scan_lines, _parse_full):
+        _code_sig(fn.__code__, h)
+    for p in (_HEADING_RE, _CLOSE_HASH_RE, _ORDERED_STEP_RE, _SLUG_RE, _TABLE_SEP_RE, _LINK_ITEM_RE, _TUTORIAL_CUE_RE, _HOWTO_HEADING_RE, _REFERENCE_HEADING_RE, _EXPLANATION_CUE_RE, _FIRST_PERSON_OPINION_RE, _IMPERATIVE_CMD_RE, *(q for _, q in _QUADRANT_HEADING_PATTERNS)):
+        h.update(f"{p.pattern}:{p.flags}|".encode())
+    h.update(repr((sorted(_IMP_STARTS), _SHELL_TOKENS, sorted(_EDGE_CASE_NAMES.items()), _COUNT_KEYS)).encode())
+    return h.hexdigest()[:12]
+
+_PARSER_SIG = _compute_parser_sig()
+
+def _copy_signals(sig: Mapping[str, Any]) -> dict[str, Any]:
+    return {**sig, **{k: list(sig[k]) for k in ("headings", "explicit_quadrant_headings") if k in sig}}
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
 class DocCache:
-    """Portable verifying-trace cache keyed by rel_posix with (mtime_ns, size) + parser hash."""
+    """Portable verifying-trace cache keyed by rel_posix with racy-git guard + self-tracking parser hash."""
     def __init__(self, path: str | os.PathLike[str] | None = None) -> None:
         self.path, self.entries, self.hits, self.misses = (Path(path) if path is not None else None), {}, 0, 0
         if self.path and self.path.is_file():
@@ -196,24 +222,23 @@ class DocCache:
                     self.entries = data["entries"]
             except (OSError, ValueError):
                 self.entries = {}
-    def get(self, rel_posix: str, mtime_ns: int, size: int) -> dict[str, Any] | None:
+    def get(self, rel_posix: str, mtime_ns: int, size: int, *, sha: str | None = None) -> dict[str, Any] | None:
         entry = self.entries.get(rel_posix)
-        if entry is None or entry.get("mtime_ns") != mtime_ns or entry.get("size") != size:
+        if entry is None: return None
+        if sha is not None:
+            if entry.get("sha256") != sha: return None
+            self.hits += 1; return entry
+        ts = entry.get("ts_ns")
+        if entry.get("mtime_ns") != mtime_ns or entry.get("size") != size or not isinstance(ts, int) or mtime_ns >= ts - _RACY_NS:
             return None
-        self.hits += 1
-        return entry
+        self.hits += 1; return entry
     def put(self, rel_posix: str, entry: dict[str, Any]) -> None:
         self.misses += 1; self.entries[rel_posix] = entry
     def prune(self, live_keys: set[str]) -> None:
-        for stale in [k for k in self.entries if k not in live_keys]:
-            del self.entries[stale]
+        for stale in [k for k in self.entries if k not in live_keys]: del self.entries[stale]
     def save(self) -> None:
-        if self.path is None:
-            return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"version": _CACHE_VERSION, "parser": _PARSER_SIG, "entries": self.entries}, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.path)
+        if self.path is not None:
+            _atomic_write(self.path, json.dumps({"version": _CACHE_VERSION, "parser": _PARSER_SIG, "entries": self.entries}, separators=(",", ":"), ensure_ascii=False))
 
 def _collect_entries(root: str | os.PathLike[str], paths: Iterable[str] | None, globs: Iterable[str] | None) -> tuple[list[tuple[str, str, int, int]], bool]:
     if paths is None and globs is None:
@@ -221,29 +246,48 @@ def _collect_entries(root: str | os.PathLike[str], paths: Iterable[str] | None, 
     root_path, out = Path(root).resolve(), []
     for rel in (list(paths) if paths is not None else scan_docs(root_path, globs=globs)):
         rel_posix = Path(rel).as_posix()
-        full = (root_path / rel_posix).resolve(); full.relative_to(root_path)
-        st = os.stat(full); out.append((rel_posix, str(full), st.st_mtime_ns, st.st_size))
+        cand = root_path / rel_posix
+        if _in_root_no_reparse(root_path, cand) is None:
+            raise ValueError(f"path escapes root or crosses symlink/junction: {rel!r}")
+        full = cand.resolve(); st = os.stat(full); out.append((rel_posix, str(full), st.st_mtime_ns, st.st_size))
     return out, False
 
-def _read_and_parse(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cache: DocCache | None, granularity: str, include_text: bool) -> tuple[dict[str, Any], str | None, list[str] | None]:
-    raw = Path(abs_path).read_bytes(); text = raw.decode("utf-8")
+def _read_and_parse(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cache: DocCache | None, granularity: str, include_text: bool, *, raw: bytes | None = None, sha: str | None = None) -> tuple[dict[str, Any], str | None, list[str] | None]:
+    raw = Path(abs_path).read_bytes() if raw is None else raw
+    sha = hashlib.sha256(raw).hexdigest() if sha is None else sha
+    text = raw.decode("utf-8")
     need_secs, need_doc = (cache is not None or granularity == "section"), (cache is not None or granularity == "document")
     secs, doc_sig, line_count = _parse_full(text, path=rel_posix, include_text=include_text and need_secs, need_sections=need_secs, need_doc=need_doc)
-    entry = {"mtime_ns": mtime_ns, "size": size, "sha256": hashlib.sha256(raw).hexdigest(), "line_count": line_count, "signals": doc_sig, "sections": [{k: s[k] for k in ("key", "level", "heading", "line", "end_line", "signals")} for s in secs]}
-    if cache is not None:
-        cache.put(rel_posix, entry)
+    entry = {"mtime_ns": mtime_ns, "size": size, "ts_ns": time.time_ns(), "sha256": sha, "line_count": line_count, "signals": doc_sig, "sections": [{k: s[k] for k in ("key", "level", "heading", "line", "end_line", "signals")} for s in secs]}
+    if cache is not None: cache.put(rel_posix, entry)
     return entry, (text if include_text else None), ([s["text"] for s in secs] if (include_text and need_secs) else None)
 
+def _check_racy(cache: DocCache, rel_posix: str, abs_path: str, mtime_ns: int, size: int) -> tuple[dict[str, Any] | None, bytes | None, str | None]:
+    ent = cache.entries.get(rel_posix)
+    if ent is None or ent.get("mtime_ns") != mtime_ns or ent.get("size") != size:
+        return None, None, None
+    raw = Path(abs_path).read_bytes(); sha = hashlib.sha256(raw).hexdigest()
+    if ent.get("sha256") != sha:
+        return None, raw, sha
+    cache.hits += 1
+    now = time.time_ns()
+    if now - mtime_ns >= _RACY_NS: ent["ts_ns"] = now
+    return ent, None, None
+
 def _load_entry(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cache: DocCache | None, granularity: str, include_text: bool) -> tuple[dict[str, Any], str | None, list[str] | None, list[str] | None]:
-    cached = cache.get(rel_posix, mtime_ns, size) if cache is not None else None
-    if cached is not None:
-        if not include_text:
-            return cached, None, None, None
-        raw = Path(abs_path).read_bytes()
-        if len(raw) == size:
+    raw, sha = None, None
+    if include_text:
+        raw = Path(abs_path).read_bytes(); sha = hashlib.sha256(raw).hexdigest()
+        cached = cache.get(rel_posix, mtime_ns, size, sha=sha) if cache is not None else None
+        if cached is not None:
             text = raw.decode("utf-8")
-            return cached, text, (_split_lines(text) if granularity == "section" else None), None
-    entry, text, sec_texts = _read_and_parse(rel_posix, abs_path, mtime_ns, size, cache, granularity, include_text)
+            return cached, text, (_split_lines(text[1:] if text.startswith("\ufeff") else text) if granularity == "section" else None), None
+    elif cache is not None:
+        cached = cache.get(rel_posix, mtime_ns, size)
+        if cached is not None: return cached, None, None, None
+        racy, raw, sha = _check_racy(cache, rel_posix, abs_path, mtime_ns, size)
+        if racy is not None: return racy, None, None, None
+    entry, text, sec_texts = _read_and_parse(rel_posix, abs_path, mtime_ns, size, cache, granularity, include_text, raw=raw, sha=sha)
     return entry, text, None, sec_texts
 
 def _emit_sections(units: dict[str, dict[str, Any]], rel_posix: str, entry: dict[str, Any], raw_lines: list[str] | None, sec_texts: list[str] | None, include_text: bool) -> None:
@@ -252,23 +296,20 @@ def _emit_sections(units: dict[str, dict[str, Any]], rel_posix: str, entry: dict
         units[f"{rel_posix}::empty"] = {"file": rel_posix, "line": 1, "end_line": 1, "heading": "(empty)", "sha256": digest, "signals": _score_signals(0, [], [], _ZERO_COUNTS, rel_posix), **({"text": ""} if include_text else {})}
         return
     for idx, sec in enumerate(secs):
-        u = {"file": rel_posix, "line": sec["line"], "end_line": sec["end_line"], "heading": sec["heading"], "sha256": digest, "signals": sec["signals"]}
+        u = {"file": rel_posix, "line": sec["line"], "end_line": sec["end_line"], "heading": sec["heading"], "sha256": digest, "signals": _copy_signals(sec["signals"])}
         if include_text:
             u["text"] = sec_texts[idx] if sec_texts is not None else ("\n".join(raw_lines[sec["line"] - 1 : sec["end_line"]]) if raw_lines is not None else "")
         units[f"{rel_posix}::{sec['key']}"] = u
 
 def doc_units(root: str | os.PathLike[str], paths: Iterable[str] | None = None, *, granularity: str = "document", globs: Iterable[str] | None = None, cache: DocCache | None = None, include_text: bool = True) -> dict[str, dict[str, Any]]:
-    if granularity not in ("document", "section"):
-        raise ValueError("granularity must be 'document' or 'section'")
+    if granularity not in ("document", "section"): raise ValueError("granularity must be 'document' or 'section'")
     discovered, full_scan = _collect_entries(root, paths, globs)
-    if cache is not None and full_scan:
-        cache.prune({rel for rel, *_ in discovered})
+    if cache is not None and full_scan: cache.prune({rel for rel, *_ in discovered})
     units: dict[str, dict[str, Any]] = {}
     for rel_posix, abs_path, mtime_ns, size in discovered:
         entry, text, raw_lines, sec_texts = _load_entry(rel_posix, abs_path, mtime_ns, size, cache, granularity, include_text)
-        if granularity == "section":
-            _emit_sections(units, rel_posix, entry, raw_lines, sec_texts, include_text); continue
-        units[rel_posix] = {"file": rel_posix, "line": 1, "end_line": max(1, entry["line_count"]), "heading": os.path.basename(rel_posix), "sha256": entry["sha256"], "signals": entry["signals"], **({"text": text or ""} if include_text else {})}
+        if granularity == "section": _emit_sections(units, rel_posix, entry, raw_lines, sec_texts, include_text); continue
+        units[rel_posix] = {"file": rel_posix, "line": 1, "end_line": max(1, entry["line_count"]), "heading": os.path.basename(rel_posix), "sha256": entry["sha256"], "signals": _copy_signals(entry["signals"]), **({"text": text or ""} if include_text else {})}
     return units
 
 def _settle_empty(Q: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any] | None:
@@ -334,9 +375,9 @@ def default_policy(Q: Mapping[str, Mapping[str, Any]], *, top: float = 0.7, marg
 def _row_id(row: Mapping[str, Any]) -> str: return str(row.get("key") if row.get("id") is None else row.get("id"))
 
 def _parse_conf(raw: Any) -> float | None:
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)): return None
-    val = float(raw)
-    return val if math.isfinite(val) and 0.0 <= val <= 1.0 else None
+    if isinstance(raw, bool): return None
+    if isinstance(raw, int): return float(raw) if 0 <= raw <= 1 else None
+    return raw if isinstance(raw, float) and math.isfinite(raw) and 0.0 <= raw <= 1.0 else None
 
 def _choice_label(row: Mapping[str, Any], qid: str) -> tuple[str | None, float | None]:
     if qid in row and not isinstance(row[qid], Mapping):
@@ -364,24 +405,26 @@ def _compass_reasons(row: Mapping[str, Any], min_confidence: float, *, check_pro
     if check_provenance and row.get("provenance_unknown"): reasons.append("provenance_unknown")
     return reasons, c_label, x_label, q_label, expected, q_conf
 
-def compass_consistency(rows: Iterable[Mapping[str, Any]], *, min_confidence: float = 0.7) -> list[dict[str, Any]]:
+def compass_consistency(rows: Iterable[Mapping[str, Any]], *, min_confidence: float = 0.7, allow_unknown_provenance: bool = True) -> list[dict[str, Any]]:
     issues = []
     for row in rows:
         key = _row_id(row)
         if bool(row.get("error")) or row.get("ok") is False:
             issues.append({"id": key, "key": key, "reasons": [f"row_error:{row.get('error')}"], "quadrant": None, "expected_quadrant": None}); continue
-        reasons, c_label, x_label, q_label, expected, _ = _compass_reasons(row, min_confidence, check_provenance=True)
+        reasons, c_label, x_label, q_label, expected, _ = _compass_reasons(row, min_confidence, check_provenance=not allow_unknown_provenance)
         if reasons: issues.append({"id": key, "key": key, "reasons": reasons, "axis_content": c_label, "axis_context": x_label, "quadrant": q_label, "expected_quadrant": expected})
     return issues
 
 def _tally_quadrant(row: Mapping[str, Any], key: str, min_confidence: float, allow_unknown_provenance: bool, q_counts: dict[str, int], o_counts: dict[str, int], unresolved: list[str], contradictions: list[str]) -> None:
-    reasons, _, _, q_label, _, q_conf = _compass_reasons(row, min_confidence, check_provenance=not allow_unknown_provenance)
-    if q_label is None: return
+    reasons, _, _, q_label, _, _ = _compass_reasons(row, min_confidence, check_provenance=not allow_unknown_provenance)
+    if q_label is None:
+        if _choice_label(row, "violation")[0] is None: unresolved.append(key)
+        return
     if any(r.startswith("compass_contradiction:") for r in reasons): contradictions.append(key)
     if q_label in q_counts and not reasons: q_counts[q_label] += 1; return
     if q_label in o_counts:
         o_counts[q_label] += 1
-        if q_label != "index_or_meta" or q_conf is None or q_conf < min_confidence or (not allow_unknown_provenance and row.get("provenance_unknown")): unresolved.append(key)
+        if q_label != "index_or_meta" or reasons: unresolved.append(key)
         return
     unresolved.append(key)
 
@@ -408,25 +451,15 @@ def audit_summary(rows: Iterable[Mapping[str, Any]], *, min_confidence: float = 
     return {"total_rows": total, "quadrants": q_counts, "other": o_counts, "missing_quadrants": [q for q in QUADRANTS if q_counts[q] == 0], "imbalances": imbalances, "violations": v_counts, "compass_contradictions": sorted(set(contradictions)), "unresolved_keys": sorted(set(unresolved)), "grants_authority": False}
 
 def open_review_inbox(review_dir: str | os.PathLike[str], manifest: Mapping[str, Any], rows: Any, *, Q: Mapping[str, Any], policy: Mapping[str, Any], question: str, root: str | os.PathLike[str] | None = None, keys: Iterable[str] | None = None, claim_fn: Callable[[Mapping[str, Any]], str] | None = None) -> dict[str, Any]:
-    if question not in Q:
-        raise ValueError(f"Unknown question {question!r} for rubric keys {sorted(Q)}")
+    if question not in Q: raise ValueError(f"Unknown question {question!r} for rubric keys {sorted(Q)}")
     selected, items = (set(keys) if keys is not None else None), {}
     for idx, row in enumerate(rows):
         uid = _row_id(row)
-        if (selected is not None and uid not in selected) or bool(row.get("error")) or row.get("ok") is False:
-            continue
+        if (selected is not None and uid not in selected) or bool(row.get("error")) or row.get("ok") is False: continue
         label, _ = _choice_label(row, question)
         items[f"diataxis-{idx + 1:04d}"] = {"unit": uid, "claim": claim_fn(row) if claim_fn is not None else f"Diátaxis {question}={label!r} on unit {uid}", "question": question}
-    if not items:
-        raise ValueError("No eligible rows selected for review inbox")
+    if not items: raise ValueError("No eligible rows selected for review inbox")
     return jv.review_queue(str(review_dir), manifest, items, Q=Q, policy=policy, root=str(root) if root is not None else None, rows=rows)
-
-def _review_plan_root(review_dir: str | os.PathLike[str]) -> str:
-    bundle = jv._open_review(str(review_dir))
-    try:
-        return jv._read_review_plan(bundle)["root"]
-    finally:
-        bundle.release()
 
 def _ledger_entry(item: Mapping[str, Any], status: Mapping[str, Any]) -> dict[str, Any]:
     latest = item["history"][-1] if item["history"] else None
@@ -434,73 +467,54 @@ def _ledger_entry(item: Mapping[str, Any], status: Mapping[str, Any]) -> dict[st
     return {"item": item["item"], "unit": item["unit"], "decision": item["verdict"], "decided_by": None if latest is None else {"reviewer": latest["reviewer"], "identity": latest["identity"]}, "fingerprint": item["fingerprint"], "view": item["view"], "cited": cited, "stale": item["stale"], "settled": bool(status["settled"] and item["stale"] is None and item["verdict"] in ("confirmed", "overturned")), "qhash": status["qhash"]}
 
 def export_adjudications(review_dir: str | os.PathLike[str], out_path: str | os.PathLike[str], *, Q: Mapping[str, Any], root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-    root_arg = str(root) if root is not None else None
-    status = jv.review_status(str(review_dir), Q=Q, root=root_arg)
-    if status["drift"]["rubric"] or status["drift"]["policy"]:
-        raise ValueError("refusing export: the review drifted from the current rubric or policy")
-    items = jv.review_items(str(review_dir), Q=Q, root=root_arg)
-    if not any(item["verdict"] != "pending" for item in items):
-        raise ValueError("refusing export: no decision has been recorded for any item")
-    ledger = {"schema": _LEDGER_SCHEMA, "grants_authority": False, "review": {"path": str(Path(review_dir).resolve()), "root": str(Path(root).resolve()) if root is not None else _review_plan_root(review_dir), **{k: status[k] for k in ("qhash", "manifest_digest", "policy_digest", "settled", "complete", "stale", "drift")}}, "entries": [_ledger_entry(item, status) for item in items]}
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(ledger, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    snap = jv.review_snapshot(str(review_dir), Q=Q, root=str(root) if root is not None else None)
+    status, items = snap["status"], snap["items"]
+    if status["drift"]["rubric"] or status["drift"]["policy"]: raise ValueError("refusing export: the review drifted from the current rubric or policy")
+    if not any(item["verdict"] != "pending" for item in items): raise ValueError("refusing export: no decision has been recorded for any item")
+    ledger = {"schema": _LEDGER_SCHEMA, "grants_authority": False, "review": {"path": str(Path(review_dir).resolve()), "root": str(Path(root).resolve()) if root is not None else snap["root"], **{k: status[k] for k in ("qhash", "manifest_digest", "policy_digest", "settled", "complete", "stale", "drift")}}, "entries": [_ledger_entry(item, status) for item in items]}
+    _atomic_write(Path(out_path), json.dumps(ledger, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
     return ledger
 
 def _safe_cited_path(root_path: Path | None, rel: Any) -> Path:
-    if root_path is None or not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel:
-        raise ValueError(f"ledger cites an unsafe source path: {rel!r}")
+    if root_path is None or not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel or ":" in rel: raise ValueError(f"ledger cites an unsafe source path: {rel!r}")
     pure = PurePosixPath(rel)
-    if pure.is_absolute() or ".." in pure.parts or Path(rel).is_absolute():
-        raise ValueError(f"ledger cites a path outside the review root: {rel!r}")
+    if pure.is_absolute() or ".." in pure.parts or Path(rel).is_absolute(): raise ValueError(f"ledger cites a path outside the review root: {rel!r}")
     cur = root_path
     for part in pure.parts:
         cur = cur / part
-        if cur.is_symlink():
-            raise ValueError(f"ledger cites a symlink: {rel!r}")
+        if _is_reparse(cur): raise ValueError(f"ledger cites a symlink or junction: {rel!r}")
     resolved = cur.resolve()
-    if not resolved.is_relative_to(root_path):
-        raise ValueError(f"ledger cites a path outside the review root: {rel!r}")
+    if not resolved.is_relative_to(root_path): raise ValueError(f"ledger cites a path outside the review root: {rel!r}")
     return resolved
 
 def _validate_citation(root_path: Path | None, citation: Mapping[str, Any]) -> str | None:
-    if not isinstance(citation, Mapping) or not isinstance(citation.get("file_sha256"), str):
-        raise ValueError("adjudication ledger holds an invalid citation")
+    if not isinstance(citation, Mapping) or not isinstance(citation.get("file_sha256"), str): raise ValueError("adjudication ledger holds an invalid citation")
     start, end = citation.get("start"), citation.get("end")
-    if type(start) is not int or type(end) is not int or start < 1 or end < start:
-        raise ValueError(f"invalid citation span: start={start!r}, end={end!r}")
+    if type(start) is not int or type(end) is not int or start < 1 or end < start: raise ValueError(f"invalid citation span: start={start!r}, end={end!r}")
     resolved = _safe_cited_path(root_path, citation.get("file"))
-    if not resolved.is_file():
-        return None
+    if not resolved.is_file(): return None
     raw = resolved.read_bytes(); sha = hashlib.sha256(raw).hexdigest()
-    if sha == citation["file_sha256"] and end > len(_split_lines(raw.decode("utf-8"))):
-        raise ValueError(f"citation end {end} exceeds file line count for {citation.get('file')!r}")
+    if sha == citation["file_sha256"] and end > max(1, len(_split_lines(raw.decode("utf-8")))): raise ValueError(f"citation end {end} exceeds file line count for {citation.get('file')!r}")
     return sha
 
 def _load_ledger(ledger_path: Path) -> tuple[dict[str, Any], list[Any]]:
-    try:
-        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ValueError(f"invalid adjudication ledger {ledger_path}: {error}") from None
-    if not isinstance(ledger, dict) or ledger.get("schema") != _LEDGER_SCHEMA or ledger.get("grants_authority") is not False:
-        raise ValueError(f"invalid diataxis adjudication ledger: {ledger_path}")
+    try: ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error: raise ValueError(f"invalid adjudication ledger {ledger_path}: {error}") from None
+    if not isinstance(ledger, dict) or ledger.get("schema") != _LEDGER_SCHEMA or ledger.get("grants_authority") is not False: raise ValueError(f"invalid diataxis adjudication ledger: {ledger_path}")
     review, entries = ledger.get("review"), ledger.get("entries")
-    if not isinstance(review, dict) or not isinstance(review.get("qhash"), str) or not isinstance(entries, list):
-        raise ValueError("adjudication ledger is missing its review identity or entries")
+    if not isinstance(review, dict) or not isinstance(review.get("qhash"), str) or not isinstance(entries, list): raise ValueError("adjudication ledger is missing its review identity or entries")
     return review, entries
 
 def _check_ledger_entry(entry: Any, review_qhash: str, root_path: Path | None, rubric_changed: bool, seen: set[str]) -> tuple[str, str, str | None]:
     bad = not isinstance(entry, dict) or not isinstance(entry.get("item"), str) or not entry["item"] or entry.get("qhash") != review_qhash or entry.get("decision") not in ("confirmed", "overturned", "unresolved", "pending") or not isinstance(entry.get("cited"), list)
-    if bad or entry["item"] in seen:
-        raise ValueError("adjudication ledger holds an invalid or duplicate entry")
+    if bad or entry["item"] in seen: raise ValueError("adjudication ledger holds an invalid or duplicate entry")
     item = entry["item"]; seen.add(item)
-    if entry["decision"] == "pending":
+    if entry["decision"] in ("pending", "unresolved"):
+        for c in entry["cited"]: _validate_citation(root_path, c)
         return item, "undecided", None
-    if not entry["cited"]:
-        raise ValueError(f"decided ledger entry {item!r} has empty cited list")
+    if not entry["cited"]: raise ValueError(f"decided ledger entry {item!r} has empty cited list")
     stale_source = any(_validate_citation(root_path, c) != c["file_sha256"] for c in entry["cited"])
-    if rubric_changed:
-        return item, "expired", "stale_rubric"
+    if rubric_changed: return item, "expired", "stale_rubric"
     return (item, "expired", str(entry["stale"])) if entry.get("stale") else ((item, "expired", "stale_source") if stale_source else (item, "current", None))
 
 def adjudications_status(path: str | os.PathLike[str], *, Q: Mapping[str, Any], root: str | os.PathLike[str] | None = None) -> dict[str, Any]:
@@ -511,12 +525,9 @@ def adjudications_status(path: str | os.PathLike[str], *, Q: Mapping[str, Any], 
     current, expired, undecided, seen = [], {}, [], set()
     for entry in entries:
         item, bucket, reason = _check_ledger_entry(entry, review["qhash"], root_path, rubric_changed, seen)
-        if bucket == "undecided":
-            undecided.append(item)
-        elif bucket == "expired":
-            expired[item] = reason or "stale"
-        else:
-            current.append(item)
+        if bucket == "undecided": undecided.append(item)
+        elif bucket == "expired": expired[item] = reason or "stale"
+        else: current.append(item)
     return {"schema": _STATUS_SCHEMA, "ledger": str(ledger_path), "review_qhash": review["qhash"], "qhash": current_qhash, "rubric_changed": rubric_changed, "entries": len(entries), "current": sorted(current), "expired": dict(sorted(expired.items())), "undecided": sorted(undecided), "counts": {"total": len(entries), "current": len(current), "expired": len(expired), "undecided": len(undecided)}, "review_settled": review.get("settled") is True, "settled": bool(entries and not expired and not undecided and review.get("settled") is True), "grants_authority": False}
 
 class dj:

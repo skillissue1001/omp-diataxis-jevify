@@ -130,17 +130,17 @@ class TestDiataxisProperties(unittest.TestCase):
                 "quadrant": q, "quadrant.conf": qc,
                 "provenance_unknown": unk,
             }
-            issues = dj.compass_consistency([row], min_confidence=0.7)
-            strict = dj.audit_summary([row], min_confidence=0.7, allow_unknown_provenance=False)
-            self.assertFalse(strict["grants_authority"])
-            pure = sum(strict["quadrants"].values())
-            if issues:
-                self.assertEqual(pure, 0)
-                if q is not None:
-                    self.assertIn("docs/sample.md", strict["unresolved_keys"])
-            else:
-                self.assertEqual(pure, 1)
-                self.assertEqual(strict["unresolved_keys"], [])
+            for allow_unk in (True, False):
+                issues = dj.compass_consistency([row], min_confidence=0.7, allow_unknown_provenance=allow_unk)
+                summ = dj.audit_summary([row], min_confidence=0.7, allow_unknown_provenance=allow_unk)
+                self.assertFalse(summ["grants_authority"])
+                pure = sum(summ["quadrants"].values())
+                if issues:
+                    self.assertEqual(pure, 0)
+                    self.assertIn("docs/sample.md", summ["unresolved_keys"])
+                else:
+                    self.assertEqual(pure, 1)
+                    self.assertEqual(summ["unresolved_keys"], [])
 
         _forall(
             lambda r: (r.choice(axes_c), r.choice(axes_x), r.choice(quads), r.choice(confs), r.choice(confs), r.choice(confs), r.choice((True, False))),
@@ -330,6 +330,133 @@ class TestDiataxisProperties(unittest.TestCase):
             st3 = dj.adjudications_status(out, Q=Q, root=root)
             self.assertFalse(st3["settled"])
             self.assertEqual(set(st3["expired"].values()), {"stale_source"})
+
+    def test_r2_regressions_all_probes(self) -> None:
+        import concurrent.futures, contextlib, errno, io, stat, time, types
+        from unittest.mock import patch
+
+        # CLAUDE-R1-08, NEON-R1-06, GPT-R1-13: provenance parity, missing quadrant, index_or_meta invalid axes, 10**400 conf
+        row_unk = {"id": "r.md", "axis_content": "cognition", "axis_content.conf": 0.95,
+                   "axis_context": "application", "axis_context.conf": 0.95,
+                   "quadrant": "reference", "quadrant.conf": 0.95, "provenance_unknown": True}
+        self.assertEqual(dj.compass_consistency([row_unk]), [])
+        self.assertEqual(dj.audit_summary([row_unk])["quadrants"]["reference"], 1)
+        self.assertTrue(dj.compass_consistency([row_unk], allow_unknown_provenance=False))
+        self.assertEqual(dj.audit_summary([row_unk], allow_unknown_provenance=False)["quadrants"]["reference"], 0)
+        self.assertIn("r.md", dj.audit_summary([row_unk], allow_unknown_provenance=False)["unresolved_keys"])
+        self.assertIn("miss.md", dj.audit_summary([{"id": "miss.md"}])["unresolved_keys"])
+        idx_bad = {"id": "idx.md", "axis_content": "mixed", "axis_content.conf": 0.95,
+                   "axis_context": "mixed", "axis_context.conf": 0.95, "quadrant": "index_or_meta", "quadrant.conf": 0.95}
+        self.assertIn("idx.md", dj.audit_summary([idx_bad])["unresolved_keys"])
+        big_row = {**row_unk, "id": "big.md", "quadrant.conf": 10**400}
+        s_big = dj.audit_summary([big_row])
+        self.assertEqual(s_big["quadrants"]["reference"], 0)
+        self.assertEqual(s_big["unresolved_keys"], ["big.md"])
+
+        # CLAUDE-R1-09, NEON-R1-04, CL-R1-20: indented headings, C#, UTF-8 BOM, linear regexes
+        sig = dj.diataxis_signals("\ufeff# C#\n\n   ## API Reference ###\n\n+ [Doc](a.md)\n")
+        self.assertEqual(sig["headings"], ["C#", "API Reference"])
+        t0 = time.perf_counter()
+        dj.diataxis_signals("- [" + "](a" * 5000 + "\n# " + "#" * 5000 + "!\n")
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 200.0)
+
+        # CLAUDE-R1-07: dynamic self-tracking _PARSER_SIG detects in-memory exec() patch with unchanged __file__
+        src_path = SKILL_DIR / "diataxis_jevify.py"
+        src_text = src_path.read_text(encoding="utf-8")
+        patched_src = src_text.replace("tutorial|getting started|walkthrough", "tutorial|getting started|walkthrough|guide", 1)
+        mod = types.ModuleType("_dj_patched_sig_test")
+        mod.__file__ = str(src_path)
+        with contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(patched_src, str(src_path), "exec"), mod.__dict__)
+        self.assertNotEqual(mod._PARSER_SIG, dj._PARSER_SIG)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # CLAUDE-R1-01, GPT-R1-05, GPT-R1-12: same-size preserved-mtime invalidation & copy-on-read no aliasing
+            doc = root / "a.md"
+            doc.write_bytes(b"# How to AAAA\n\n1. Run it.\n")
+            st0 = doc.stat()
+            c = dj.DocCache(root / "cache.json")
+            u1 = dj.doc_units(root, cache=c, include_text=True)
+            u1["a.md"]["signals"]["empty"] = True
+            u1["a.md"]["signals"]["headings"].append("POISON")
+            c.save()
+            u2 = dj.doc_units(root, cache=dj.DocCache(root / "cache.json"), include_text=False)
+            self.assertFalse(u2["a.md"]["signals"]["empty"])
+            self.assertNotIn("POISON", u2["a.md"]["signals"]["headings"])
+            doc.write_bytes(b"# Why is BBBB\n\n1. Run it.\n")
+            os.utime(doc, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+            u3 = dj.doc_units(root, cache=c, include_text=True)["a.md"]
+            self.assertEqual(u3["sha256"], hashlib.sha256(b"# Why is BBBB\n\n1. Run it.\n").hexdigest())
+            self.assertEqual(u3["signals"]["headings"], ["Why is BBBB"])
+
+            # GPT-R1-16: concurrent DocCache.save() uses unique staging filenames
+            copies = [dj.DocCache(root / "shared.json"), dj.DocCache(root / "shared.json")]
+            for ci in copies:
+                dj.doc_units(root, ["a.md"], cache=ci, include_text=False)
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                for fut in [pool.submit(ci.save) for ci in copies]:
+                    fut.result(timeout=5)
+
+            # CLAUDE-R1-12 & GPT-R1-03: canonical _split_lines in jv._cite with U+2028/CRLF
+            ufile = root / "u2028.md"
+            ufile.write_bytes("alpha\u2028beta\r\n# Reference\r\n".encode("utf-8"))
+            units = dj.doc_units(root, ["u2028.md"], granularity="section")
+            Q = dj.compass_rubric()
+            with contextlib.redirect_stdout(io.StringIO()):
+                states = jv.states(units, dj.render_doc_state)
+                manifest = jv.extraction(units, states, root=root)
+                rdir = str(root / "rev-u2028")
+                jv.review_queue(rdir, manifest, {"one": {"unit": "u2028.md::L2-reference", "claim": "Ref"}},
+                                Q=Q, policy=dj.default_policy(Q), root=str(root))
+                item, = jv.review_items(rdir, Q=Q, root=str(root))
+            self.assertEqual(item["excerpt"]["quote"], "# Reference")
+
+            # GPT-R1-15: unresolved verdict exports and reads back without crashing
+            with contextlib.redirect_stdout(io.StringIO()):
+                b = jv.review_questions(rdir, Q=Q, root=str(root))["bindings"]["one"]
+                jv.adjudicate(rdir, [{"item": "one", "verdict": "unresolved", "fingerprint": b["fingerprint"], "view": b["view"]}],
+                              Q=Q, reviewer={"kind": "human", "id": "pbt"}, root=str(root))
+            u_out = root / "unresolved-ledger.json"
+            dj.export_adjudications(rdir, u_out, Q=Q, root=root)
+            u_st = dj.adjudications_status(u_out, Q=Q, root=root)
+            self.assertFalse(u_st["settled"])
+            self.assertEqual(u_st["undecided"], ["one"])
+
+            # NEON-R1-07 & NEON-R1-08: empty-file 1..1 span accepted; colon/drive-relative rejected
+            (root / "empty.md").write_text("", encoding="utf-8")
+            e_lp = root / "empty-ledger.json"
+            qh = jv.qhash(Q)
+            e_lp.write_text(json.dumps({
+                "schema": "diataxis-adjudications/1", "grants_authority": False,
+                "review": {"qhash": qh, "root": str(root), "settled": True},
+                "entries": [{"item": "e1", "qhash": qh, "decision": "confirmed",
+                             "cited": [{"file": "empty.md", "file_sha256": hashlib.sha256(b"").hexdigest(), "start": 1, "end": 1}]}],
+            }), encoding="utf-8")
+            self.assertTrue(dj.adjudications_status(e_lp, Q=Q, root=root)["settled"])
+            for bad_rel in ("C:README.md", "foo:bar.md"):
+                with self.assertRaises(ValueError):
+                    dj._safe_cited_path(root.resolve(), bad_rel)
+
+            # GPT-R1-04: failed acquire() cleans up lock and FD
+            b1, b2 = jv_mod._JvBundle(root / "lk"), jv_mod._JvBundle(root / "lk")
+            with patch.object(os, "fsync", side_effect=OSError(errno.EIO, "fsync fail")):
+                with self.assertRaises(OSError):
+                    b1.acquire()
+            b2.acquire()
+            b2.release()
+
+            # GPT-R1-07 & CLAUDE-R1-11: evidence._publish fails closed on ENOTSUP & read-only on Windows
+            ev_root = root / "ev"
+            ev_root.mkdir()
+            with patch.object(ev, "_HAS_DIR_FD", False), patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "no link")):
+                with self.assertRaises(OSError):
+                    ev._publish(ev_root, "x.json", b"{}")
+            self.assertFalse((ev_root / "x.json").exists())
+            ev._publish(ev_root, "ro.json", b"{}")
+            if sys.platform == "win32":
+                self.assertEqual(os.stat(ev_root / "ro.json").st_mode & stat.S_IWRITE, 0)
 
 
 if __name__ == "__main__":
