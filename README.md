@@ -64,6 +64,10 @@ Python 3.10 or newer, standard library only:
 python3 -m unittest discover -s tests -v
 ```
 
+### Glob contract
+
+`dj.scan_docs(..., globs=...)` and `dj.doc_units(..., globs=...)` follow explicit-mode `Path.glob(pattern, case_sensitive=(os.name != "nt"))` on Python >=3.13 over regular files enumerated by the junction-safe walker. On Windows this deliberately diverges from upstream v0.3.2 and default `Path.glob` (`case_sensitive=None`): Unicode case-fold literals (`\u212a`, `\u017f`, `\u212b`, Deseret, `\u0130`, `\u0131`) select the case-fold match and Win32 trailing dot/space aliases (`a.md.`, `a.md `) select nothing, so selection depends only on enumerated names and the pattern across NTFS, case-sensitive NTFS directories, and SMB. As a deliberate deviation from `Path.glob`, any pattern with a `..` segment raises `ValueError` (alongside empty/dot-only patterns; anchored patterns raise `NotImplementedError`).
+
 ## Licence and attribution
 
 MIT for the plugin and helper; CC-BY-SA-4.0 for the Diátaxis-derived skill documents, rubrics and

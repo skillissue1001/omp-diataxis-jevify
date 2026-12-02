@@ -907,9 +907,20 @@ class TestDiataxisProperties(unittest.TestCase):
                 with contextlib.suppress(OSError):
                     os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
 
-        # --- Part A: _atomic_write ordinal fault matrix (existing old bytes & absent destination) ---
-        def _run_atomic_traced(has_old: bool, fault_at: int | None, fault_fn: object, persistent_replace: bool = False) -> tuple[list[str], str, bytes | None, list[str]]:
+        # --- Part A: _atomic_write ordinal fault matrix (existing old bytes & absent destination, incl. failure-branch cleanup ordinals) ---
+        def _run_atomic_traced(
+            has_old: bool,
+            fault_at: int | None,
+            fault_fn: object,
+            persistent_replace: bool = False,
+            unlink_fault_at: int | None = None,
+            unlink_fault_fn: object = None,
+            unlink_fault_count: int = 0,
+            fast_sleep: bool = True,
+        ) -> tuple[list[str], str, Exception | None, bytes | None, list[str], list[bool], list[str]]:
             calls: list[str] = []
+            unlink_existed: list[bool] = []
+            unlink_faults_left = [unlink_fault_count]
             real_open, real_replace, real_unlink = Path.open, os.replace, Path.unlink
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -924,6 +935,9 @@ class TestDiataxisProperties(unittest.TestCase):
                         if on_fault is not None:
                             on_fault()
                         raise fault_fn()
+                    if kind == "temp.unlink" and unlink_fault_at is not None and idx >= unlink_fault_at and unlink_faults_left[0] > 0:
+                        unlink_faults_left[0] -= 1
+                        raise unlink_fault_fn()
 
                 class _StreamProxy:
                     def __init__(self, inner: object) -> None:
@@ -961,41 +975,167 @@ class TestDiataxisProperties(unittest.TestCase):
 
                 def _w_unlink(self_p: Path, *a: object, **k: object) -> None:
                     if self_p.parent == root and self_p != target:
+                        unlink_existed.append(self_p.exists())
                         _step("temp.unlink")
                     return real_unlink(self_p, *a, **k)
 
                 outcome = "ok"
-                with patch.object(Path, "open", _w_open), patch.object(os, "replace", _w_replace), patch.object(Path, "unlink", _w_unlink):
+                raised: Exception | None = None
+                with contextlib.ExitStack() as stk:
+                    stk.enter_context(patch.object(Path, "open", _w_open))
+                    stk.enter_context(patch.object(os, "replace", _w_replace))
+                    stk.enter_context(patch.object(Path, "unlink", _w_unlink))
+                    if fast_sleep:
+                        stk.enter_context(patch.object(dj.time, "sleep", lambda _s: None))
                     try:
                         dj._atomic_write(target, new_bytes.decode("utf-8"))
                     except Exception as exc:
                         outcome = f"exc:{type(exc).__name__}"
+                        raised = exc
                 after = target.read_bytes() if target.exists() else None
                 leftovers = [p.name for p in root.iterdir() if p != target]
-                return calls, outcome, after, leftovers
+                scanned = dj.scan_docs(root)
+                return calls, outcome, raised, after, leftovers, unlink_existed, scanned
 
         for has_old in (True, False):
-            ctrl_calls, ctrl_out, ctrl_after, ctrl_left = _run_atomic_traced(has_old, None, None)
+            ctrl_calls, ctrl_out, _, ctrl_after, ctrl_left, _, _ = _run_atomic_traced(has_old, None, None)
             self.assertEqual(ctrl_out, "ok")
             self.assertEqual(ctrl_after, new_bytes)
             self.assertEqual(ctrl_left, [])
             self.assertGreaterEqual(len(ctrl_calls), 5)
+            expected_old = old_bytes if has_old else None
             for k, kind in enumerate(ctrl_calls):
                 for fname, ffn in faults:
                     matrix_cases += 1
-                    _, out, after, left = _run_atomic_traced(has_old, k, ffn)
-                    expected_old = old_bytes if has_old else None
+                    _, out, _, after, left, _, _ = _run_atomic_traced(has_old, k, ffn)
                     ok = ((out == "ok" and after == new_bytes) or (out.startswith("exc:") and after == expected_old)) and left == []
                     if not ok:
                         violations.append(f"atomic has_old={has_old} k={k}({kind}) {fname}: out={out} after={after!r} left={left}")
             # Persistent PermissionError on os.replace (all 4 retries fail)
             rep_idx = ctrl_calls.index("os.replace")
             matrix_cases += 1
-            _, out, after, left = _run_atomic_traced(has_old, rep_idx, faults[0][1], persistent_replace=True)
-            expected_old = old_bytes if has_old else None
+            _, out, _, after, left, _, _ = _run_atomic_traced(has_old, rep_idx, faults[0][1], persistent_replace=True)
             if not (out == "exc:PermissionError" and after == expected_old and left == []):
                 violations.append(f"atomic persistent_replace has_old={has_old}: out={out} after={after!r} left={left}")
 
+            # Failure branches where the temp REALLY EXISTS at cleanup unlink: record ordinals and inject cleanup faults
+            fail_triggers = (
+                ("write_enospc", ctrl_calls.index("stream.write"), faults[2][1], False),
+                ("flush_eio", ctrl_calls.index("stream.flush"), faults[1][1], False),
+                ("close_eio", ctrl_calls.index("stream.close"), faults[1][1], False),
+                ("replace_4x_perm", rep_idx, faults[0][1], True),
+            )
+            for trig_name, trig_idx, trig_fn, trig_persist in fail_triggers:
+                orig_err = trig_fn()
+                f_calls, f_out, f_exc, f_after, f_left, f_uex, _ = _run_atomic_traced(
+                    has_old, trig_idx, lambda e=orig_err: e, persistent_replace=trig_persist
+                )
+                self.assertIs(f_exc, orig_err, f"{trig_name} control did not preserve original exception")
+                self.assertEqual(f_after, expected_old)
+                self.assertEqual(f_left, [])
+                self.assertTrue(f_uex and f_uex[0], f"{trig_name} cleanup unlink never saw an existing temp: {f_uex}")
+                unlink_ordinals = [i for i, c in enumerate(f_calls) if c == "temp.unlink"]
+                self.assertTrue(unlink_ordinals, f"no cleanup unlink ordinal recorded for {trig_name}")
+                for u_ord in unlink_ordinals:
+                    # Transient PermissionError (1, 2, 3 denials): retry recovers temp, original exception raised
+                    for denials in (1, 2, 3):
+                        matrix_cases += 1
+                        err_i = trig_fn()
+                        _, out, exc, after, left, uex, _ = _run_atomic_traced(
+                            has_old, trig_idx, lambda e=err_i: e, persistent_replace=trig_persist,
+                            unlink_fault_at=u_ord, unlink_fault_fn=faults[0][1], unlink_fault_count=denials,
+                        )
+                        if not (exc is err_i and after == expected_old and left == [] and len(uex) == denials + 1 and all(uex)):
+                            violations.append(
+                                f"cleanup-recover has_old={has_old} {trig_name} u_ord={u_ord} denials={denials}: out={out} same_exc={exc is err_i} after={after!r} left={left} uex={uex}"
+                            )
+                    # Exhausted 4 PermissionError denials: original error preserved, leftover is hidden .tmp unselected by scan_docs
+                    matrix_cases += 1
+                    err_4 = trig_fn()
+                    _, out, exc, after, left, uex, scanned = _run_atomic_traced(
+                        has_old, trig_idx, lambda e=err_4: e, persistent_replace=trig_persist,
+                        unlink_fault_at=u_ord, unlink_fault_fn=faults[0][1], unlink_fault_count=4,
+                    )
+                    hidden_tmp = len(left) == 1 and left[0].startswith(".") and left[0].endswith(".tmp") and scanned == []
+                    if not (exc is err_4 and after == expected_old and hidden_tmp and len(uex) == 4):
+                        violations.append(
+                            f"cleanup-4x-denied has_old={has_old} {trig_name} u_ord={u_ord}: out={out} same_exc={exc is err_4} after={after!r} left={left} uex={uex} scanned={scanned}"
+                        )
+                    # Non-PermissionError OSError (EIO, ENOSPC) on cleanup unlink: original error never masked
+                    for u_fname, u_ffn in faults[1:]:
+                        matrix_cases += 1
+                        err_o = trig_fn()
+                        _, out, exc, after, left, uex, scanned = _run_atomic_traced(
+                            has_old, trig_idx, lambda e=err_o: e, persistent_replace=trig_persist,
+                            unlink_fault_at=u_ord, unlink_fault_fn=u_ffn, unlink_fault_count=1,
+                        )
+                        hidden_tmp = len(left) == 1 and left[0].startswith(".") and left[0].endswith(".tmp") and scanned == []
+                        if not (exc is err_o and after == expected_old and hidden_tmp):
+                            violations.append(
+                                f"cleanup-oserr has_old={has_old} {trig_name} u_ord={u_ord} {u_fname}: out={out} same_exc={exc is err_o} after={after!r} left={left} scanned={scanned}"
+                            )
+
+        # --- Part A2: GPT-R5-04 fixed sequences (real DocCache.save + real sleep) ---
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dest = root / "cache.json"
+            old_cache = b'{"prior":"complete"}\n'
+            dest.write_bytes(old_cache)
+            real_open, real_unlink, real_replace = Path.open, Path.unlink, os.replace
+            # Sequence 1: partial 5-byte write + flush + ENOSPC, then 1 transient PermissionError on unlink
+            matrix_cases += 1
+            trace1: list[bytes | None] = []
+            write_err = OSError(errno.ENOSPC, "disk full after a partial temp write")
+            class _PartialStream:
+                def __init__(self, inner: object) -> None: self._i = inner
+                def __enter__(self) -> "_PartialStream": self._i.__enter__(); return self
+                def __exit__(self, *a: object) -> object: return self._i.__exit__(*a)
+                def write(self, text: str) -> int:
+                    self._i.write(text[:5]); self._i.flush(); raise write_err
+            def _open_partial(p: Path, mode: str = "r", *a: object, **k: object) -> object:
+                s = real_open(p, mode, *a, **k)
+                return _PartialStream(s) if p.suffix == ".tmp" and "w" in mode else s
+            def _unlink_once(p: Path, *a: object, **k: object) -> None:
+                if p.suffix == ".tmp":
+                    trace1.append(p.read_bytes() if p.exists() else None)
+                    if len(trace1) == 1:
+                        raise PermissionError(errno.EACCES, "transient temp delete failure")
+                return real_unlink(p, *a, **k)
+            with patch.object(Path, "open", _open_partial), patch.object(Path, "unlink", _unlink_once), patch.object(os, "replace") as rep_mock:
+                try:
+                    dj.DocCache(dest).save()
+                except OSError as err:
+                    self.assertIs(err, write_err)
+                else:
+                    self.fail("partial write did not raise")
+                self.assertEqual(rep_mock.call_count, 0)
+            self.assertEqual(trace1[0], b'{"ver')
+            self.assertEqual(dest.read_bytes(), old_cache)
+            self.assertEqual(list(root.iterdir()), [dest])
+            # Sequence 2: 4 denied os.replace attempts followed by 1 transient PermissionError on unlink
+            matrix_cases += 1
+            trace2: list[bytes | None] = []
+            rep_err = PermissionError(errno.EACCES, "persistent replace denial")
+            rep_calls = [0]
+            def _rep_4x(src: object, dst: object) -> None:
+                rep_calls[0] += 1; raise rep_err
+            def _unlink_once2(p: Path, *a: object, **k: object) -> None:
+                if p.suffix == ".tmp":
+                    trace2.append(p.read_bytes() if p.exists() else None)
+                    if len(trace2) == 1:
+                        raise PermissionError(errno.EACCES, "transient temp delete failure")
+                return real_unlink(p, *a, **k)
+            with patch.object(os, "replace", _rep_4x), patch.object(Path, "unlink", _unlink_once2):
+                try:
+                    dj.DocCache(dest).save()
+                except PermissionError as err:
+                    self.assertIs(err, rep_err)
+                else:
+                    self.fail("4x denied replace did not raise")
+            self.assertEqual(rep_calls[0], 4)
+            self.assertTrue(trace2 and trace2[0] and trace2[0].startswith(b'{"version":'))
+            self.assertEqual(dest.read_bytes(), old_cache)
+            self.assertEqual(list(root.iterdir()), [dest])
         # --- Part B: evidence._publish ordinal fault matrix (existing old bytes conflict, identical, & absent) ---
         def _run_publish_traced(mode: str, fault_at: int | None, fault_fn: object) -> tuple[list[str], str, bytes | None, list[str]]:
             calls: list[str] = []
@@ -1136,7 +1276,7 @@ class TestDiataxisProperties(unittest.TestCase):
         self.assertEqual(violations, [], "\n".join(violations[:10]))
 
     def test_r5_read_fault_matrix_and_upstream_model(self) -> None:
-        import contextlib, errno, io, shutil, subprocess, types
+        import contextlib, errno, hashlib, io, shutil, subprocess, types
         from unittest.mock import patch
 
         # --- Part A: Upstream v0.3.2 (bcfcada5) parity on root cases and explicit-path case ---
@@ -1181,21 +1321,25 @@ class TestDiataxisProperties(unittest.TestCase):
                     {k: v["sha256"] for k, v in up.doc_units(root, paths=["docs/a.md"]).items()},
                 )
 
-        # --- Part B: Mechanically enumerated read-side OS call ordinal matrix ---
-        def _mk_win53() -> OSError:
-            err = FileNotFoundError(errno.ENOENT, "bad netpath")
-            try:
-                err.winerror = 53  # type: ignore[attr-defined]
-            except AttributeError:
-                err = FileNotFoundError(errno.ENOENT, "bad netpath", None, 53)
+        # --- Part B: Mechanically enumerated read-side OS call ordinal matrix (with real open winerror=None -> lstat classification) ---
+        def _mk_fnf(winerr: int | None, msg: str) -> OSError:
+            err = FileNotFoundError(errno.ENOENT, msg)
+            if winerr is not None:
+                try:
+                    err.winerror = winerr  # type: ignore[attr-defined]
+                except AttributeError:
+                    err = FileNotFoundError(errno.ENOENT, msg, None, winerr)
             return err
 
+        # Each spec: (name, is_absent, stat_or_direct_fn, lstat_after_open_fn_or_None_if_succeeds)
         fault_specs = (
-            ("absent_enoent", True, lambda: FileNotFoundError(errno.ENOENT, "vanished")),
-            ("absent_notdir", True, lambda: NotADirectoryError(errno.ENOTDIR, "not a dir")),
-            ("fault_eio", False, lambda: OSError(errno.EIO, "i/o error")),
-            ("fault_eacces", False, lambda: PermissionError(errno.EACCES, "denied")),
-            ("fault_win53", False, _mk_win53),
+            ("absent_enoent", True, lambda: _mk_fnf(2 if os.name == "nt" else None, "vanished"), lambda: _mk_fnf(2 if os.name == "nt" else None, "vanished")),
+            ("absent_win3", True, lambda: _mk_fnf(3, "path not found"), lambda: _mk_fnf(3, "path not found")),
+            ("absent_notdir", True, lambda: NotADirectoryError(errno.ENOTDIR, "not a dir"), None),
+            ("fault_eio", False, lambda: OSError(errno.EIO, "i/o error"), None),
+            ("fault_eacces", False, lambda: PermissionError(errno.EACCES, "denied"), None),
+            ("fault_win53", False, lambda: _mk_fnf(53, "bad netpath"), lambda: _mk_fnf(53, "bad netpath")),
+            ("fault_win67", False, lambda: _mk_fnf(67, "bad netname"), lambda: _mk_fnf(67, "bad netname")),
         )
 
         def _build_fixture(root: Path) -> None:
@@ -1220,9 +1364,16 @@ class TestDiataxisProperties(unittest.TestCase):
                 return sorted(dj.doc_units(root, paths=["docs/a.md"], include_text=True))
             raise AssertionError(mode)
 
-        def _run_traced(root: Path, mode: str, fault_at: int | None, fault_fn: object) -> tuple[list[tuple[str, str, bool, bool]], tuple[str, object]]:
+        def _run_traced(
+            root: Path,
+            mode: str,
+            fault_at: int | None,
+            fault_fn: object,
+            *,
+            open_lstat_fn: object = None,
+            open_uses_real_fnf: bool = False,
+        ) -> tuple[list[tuple[str, str, bool, bool]], tuple[str, object]]:
             root_abs = os.path.normcase(os.path.abspath(root))
-            # Pre-warm cache outside trace for units_racy
             warm_cache = None
             if mode == "units_racy":
                 warm_cache = dj.DocCache(None)
@@ -1230,6 +1381,7 @@ class TestDiataxisProperties(unittest.TestCase):
                 for ent in warm_cache.entries.values():
                     ent["ts_ns"] = max(ent["mtime_ns"], ent.get("ctime_ns", 0))
             calls: list[tuple[str, str, bool, bool]] = []
+            pending_lstat: dict[str, object] = {}
             real_stat, real_lstat, real_scandir, real_read_bytes = os.stat, os.lstat, os.scandir, Path.read_bytes
 
             def _norm(p: object) -> str:
@@ -1241,6 +1393,10 @@ class TestDiataxisProperties(unittest.TestCase):
                 idx = len(calls)
                 calls.append((kind, os.path.abspath(os.fspath(p)), is_root, is_dir))
                 if fault_at is not None and idx == fault_at:
+                    if kind == "read_bytes" and open_uses_real_fnf:
+                        if open_lstat_fn is not None:
+                            pending_lstat[np] = open_lstat_fn
+                        raise _mk_fnf(None, "open failed (winerror=None)")
                     raise fault_fn()
 
             class _EntryProxy:
@@ -1283,6 +1439,10 @@ class TestDiataxisProperties(unittest.TestCase):
 
             def _w_lstat(p: object, *a: object, **k: object) -> os.stat_result:
                 import stat as _st
+                np = _norm(p)
+                if np in pending_lstat:
+                    fn = pending_lstat.pop(np)
+                    raise fn()  # type: ignore[operator]
                 res = real_lstat(p, *a, **k)
                 _step("os.lstat", p, _st.S_ISDIR(res.st_mode))
                 return res
@@ -1305,7 +1465,7 @@ class TestDiataxisProperties(unittest.TestCase):
                         val = sorted(dj.doc_units(root, paths=["docs/a.md"], include_text=True))
                     return calls, ("ok", val)
                 except OSError as exc:
-                    return calls, ("exc", type(exc).__name__)
+                    return calls, ("exc", type(exc).__name__, getattr(exc, "winerror", None))
 
         def _real_delete_oracle(mode: str, rel_to_delete: str) -> object:
             with tempfile.TemporaryDirectory() as td2:
@@ -1332,9 +1492,10 @@ class TestDiataxisProperties(unittest.TestCase):
                         rel = Path(fpath).relative_to(root).as_posix() if not is_root else ""
                     except ValueError:
                         rel = fpath
-                    for fname, is_absent, ffn in fault_specs:
+                    for fname, is_absent, ffn, lstat_fn in fault_specs:
                         read_matrix += 1
-                        _, got = _run_traced(root, mode, k, ffn)
+                        use_real_fnf = kind == "read_bytes" and lstat_fn is not None
+                        _, got = _run_traced(root, mode, k, ffn, open_lstat_fn=lstat_fn, open_uses_real_fnf=use_real_fnf)
                         if mode == "explicit_paths":
                             want: tuple[str, object] = ("exc", None)
                         elif is_root:
@@ -1350,12 +1511,73 @@ class TestDiataxisProperties(unittest.TestCase):
                         if want[0] == "exc":
                             if got[0] != "exc":
                                 disagreements.append(f"{mode} k={k}({kind} {rel or '<root>'} dir={is_dir}) {fname}: want exc, got {got}")
+                            elif use_real_fnf and fname in ("fault_win53", "fault_win67"):
+                                want_we = 53 if fname == "fault_win53" else 67
+                                if got[2] != want_we:
+                                    disagreements.append(f"{mode} k={k}({kind} {rel}) {fname}: want winerror={want_we}, got {got}")
                         elif got != want:
                             disagreements.append(f"{mode} k={k}({kind} {rel or '<root>'} dir={is_dir}) {fname}: want {want}, got {got}")
+                    if kind == "read_bytes":
+                        # Open raises FileNotFoundError(winerror=None) while os.lstat succeeds -> must raise original FileNotFoundError
+                        read_matrix += 1
+                        _, got_ok = _run_traced(root, mode, k, None, open_lstat_fn=None, open_uses_real_fnf=True)
+                        if got_ok[0] != "exc" or got_ok[1] != "FileNotFoundError":
+                            disagreements.append(f"{mode} k={k}({kind} {rel}) fault_open_lstat_ok: want FileNotFoundError, got {got_ok}")
 
-        self.assertGreaterEqual(read_matrix, 200)
+            # Real OS winerror=3 cell on Windows (unmocked missing parent dir) + _read_bytes classification
+            missing_under_missing_dir = root / "no_such_parent_dir" / "a.md"
+            read_matrix += 1
+            try:
+                os.lstat(missing_under_missing_dir)
+                self.fail("expected FileNotFoundError for missing parent dir")
+            except FileNotFoundError as real_err:
+                if os.name == "nt":
+                    self.assertEqual(getattr(real_err, "winerror", None), 3)
+                self.assertTrue(dj._is_absent(real_err))
+            with self.assertRaises(dj._AbsentRead):
+                dj._read_bytes(missing_under_missing_dir)
+
+            # Citation read site (:485 / _validate_citation): open FileNotFoundError(winerror=None) classified by os.lstat
+            cite_target = root / "docs" / "a.md"
+            root_resolved = root.resolve()
+            cite_norm = os.path.normcase(str(cite_target.resolve()))
+            cite_raw = cite_target.read_bytes()
+            cite_sha = hashlib.sha256(cite_raw).hexdigest()
+            citation = {"file": "docs/a.md", "start": 1, "end": 1, "file_sha256": cite_sha}
+            real_rb, real_ls = Path.read_bytes, os.lstat
+            for cname, lstat_err_fn, expect_absent in (
+                ("cite_absent_win2", lambda: _mk_fnf(2 if os.name == "nt" else None, "gone"), True),
+                ("cite_absent_win3", lambda: _mk_fnf(3, "path not found"), True),
+                ("cite_fault_win67", lambda: _mk_fnf(67, "bad netname"), False),
+                ("cite_fault_lstat_ok", None, False),
+            ):
+                read_matrix += 1
+                # Trigger open fault only inside _validate_citation after _safe_cited_path's lstat
+                called_rb = [False]
+                def _c_rb2(p: Path) -> bytes:
+                    if os.path.normcase(os.path.abspath(str(p))) == cite_norm:
+                        called_rb[0] = True
+                        raise _mk_fnf(None, "open failed")
+                    return real_rb(p)
+                def _c_ls2(p: object, _lfn: object = lstat_err_fn) -> os.stat_result:
+                    if called_rb[0] and os.path.normcase(os.path.abspath(os.fspath(p))) == cite_norm and _lfn is not None:
+                        raise _lfn()  # type: ignore[operator]
+                    return real_ls(p)
+                with patch.object(Path, "read_bytes", _c_rb2), patch.object(os, "lstat", _c_ls2):
+                    if expect_absent:
+                        res_c = dj._validate_citation(root.resolve(), citation)
+                        if res_c is not None:
+                            disagreements.append(f"{cname}: want None, got {res_c!r}")
+                    else:
+                        try:
+                            res_c = dj._validate_citation(root.resolve(), citation)
+                            disagreements.append(f"{cname}: want exc, got {res_c!r}")
+                        except FileNotFoundError as exc_c:
+                            if cname == "cite_fault_win67" and getattr(exc_c, "winerror", None) != 67:
+                                disagreements.append(f"{cname}: want winerror=67, got {exc_c!r}")
+
+        self.assertGreaterEqual(read_matrix, 280)
         self.assertEqual(disagreements, [], "\n".join(disagreements[:10]))
-
     def test_r5_differential_glob_oracle_313_314(self) -> None:
         import hashlib, json, subprocess
         rng = random.Random(20261205)
@@ -1395,11 +1617,20 @@ class TestDiataxisProperties(unittest.TestCase):
                 out.append(pat)
             return out
 
+        # Physical-name corpus (literal, bracket, and **/ segments): ASCII control, Unicode case-fold pairs, trailing dot/space, colon names
+        phys_chars = ["\x01", "\x1f", "\t", "\n", "\r", "\u212a", "\u017f", "\u212b", "\U00010400", "\U00010428", "\u0130", "\u0131", "\u1e9e", "\u00b5", "\u03c2"]
+        phys_files = ["k.md", "s.md", "\u00e5.md", "\U00010400.md", "i.md", "\u0131.md", "\u00df.md", "\u03bc.md", "\u03c3.md", "a.md.", "a.md ", "a.md:s", "a.md::$DATA"]
+        phys_pats = ["K.md", "[K].md", "**/K.md", "I.md", "[I].md", "**/I.md", "a.md.", "a.md ", "a.md. .", "a.md:s", "a.md::$DATA", "docs/a.md.", "docs/a.md ", "docs/a.md:s", "docs/[a].md.", "docs/[a].md ", "**/a.md.", "**/a.md ", "**/a.md:s"]
+        for ch in phys_chars:
+            phys_pats += [f"{ch}.md", f"[{ch}].md", f"**/{ch}.md", f"docs/{ch}.md", f"docs/[{ch}].md"]
+        fixed_pats = fixed_pats + phys_pats
+
         oracle_code = (
-            "import hashlib, json, sys\n"
+            "import hashlib, json, os, sys\n"
             "from pathlib import Path\n"
             "spec = json.loads(sys.stdin.read())\n"
             "skip = set(spec['skip'])\n"
+            "cs = os.name != 'nt'\n"
             "out = []\n"
             "for item in spec['cases']:\n"
             "    r = Path(item['root'])\n"
@@ -1407,7 +1638,7 @@ class TestDiataxisProperties(unittest.TestCase):
             "    for pat in item['pats']:\n"
             "        try:\n"
             "            files = {}\n"
-            "            for q in r.glob(pat):\n"
+            "            for q in r.glob(pat, case_sensitive=cs):\n"
             "                if not q.is_file(): continue\n"
             "                rel = q.relative_to(r).as_posix()\n"
             "                if any(s in skip for s in rel.split('/')[:-1]): continue\n"
@@ -1458,6 +1689,15 @@ class TestDiataxisProperties(unittest.TestCase):
                             p.write_bytes(f"# {n} {trial} {idx}\n".encode())
                         except OSError:
                             pass
+                # Populate physical-name corpus files at root and docs/ (skipping names the host OS forbids)
+                for parent_d in (r, r / "docs"):
+                    for idx, n in enumerate(phys_files + [f"{c}.md" for c in phys_chars]):
+                        p = parent_d / n
+                        if not p.exists():
+                            try:
+                                p.write_bytes(f"# phys {n!r} {trial} {idx}\n".encode())
+                            except OSError:
+                                pass
                 if os.name != "nt":
                     (r / "docs" / "a").mkdir(exist_ok=True)
                     (r / "docs" / "a" / "b.md").write_bytes(f"# nested alias {trial}\n".encode())
@@ -1470,11 +1710,15 @@ class TestDiataxisProperties(unittest.TestCase):
                 pats = list(dict.fromkeys(fixed_pats + _gen_pats(35)))
                 cases_spec.append({"root": str(r), "pats": pats})
 
-            # Security check: .. never escapes root
-            for pat in ("..", "../outside.md", "docs/../../outside.md", "**/../outside.md"):
-                self.assertEqual(dj.scan_docs(roots[0], globs=[pat]), [], f"escape pattern returned files: {pat!r}")
-                self.assertEqual(dj.doc_units(roots[0], globs=[pat], include_text=False), {})
-
+            # Deliberate deviation from Path.glob: any pattern containing a '..' segment raises ValueError
+            for pat in ("..", "../", "docs/..", "docs/../a.md", "docs/sub/../a.md", "**/..", "docs/**/../a.md", "../outside.md", "docs/../../outside.md", "**/../outside.md", "docs/../", "docs/a.md/.."):
+                with self.assertRaises(ValueError, msg=f"expected ValueError for '..' pattern {pat!r}"):
+                    dj.scan_docs(roots[0], globs=[pat])
+                with self.assertRaises(ValueError, msg=f"expected ValueError for '..' pattern {pat!r}"):
+                    dj.doc_units(roots[0], globs=[pat], include_text=False)
+            # Non-'..' dot-containing segments remain valid patterns (must not raise ValueError)
+            for pat in ("docs/.../a.md", "docs/..md"):
+                self.assertEqual(dj.scan_docs(roots[0], globs=[pat]), [])
             # Evaluate fork once for all (trial, pat)
             got_all: list[dict[str, dict[str, object]]] = []
             total_cases = 0
@@ -1539,7 +1783,8 @@ class TestDiataxisProperties(unittest.TestCase):
                     if sys.version_info >= (3, 13) or not _is_313_only(pat):
                         try:
                             files = {}
-                            for q in r.glob(pat):
+                            it_g = r.glob(pat, case_sensitive=(os.name != "nt")) if sys.version_info >= (3, 12) else r.glob(pat)
+                            for q in it_g:
                                 if not q.is_file():
                                     continue
                                 rel = q.relative_to(r).as_posix()

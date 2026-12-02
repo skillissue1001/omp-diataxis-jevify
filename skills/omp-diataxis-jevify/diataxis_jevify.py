@@ -63,7 +63,7 @@ def _in_root_no_reparse(root_path: Path, cand: Path) -> Path | None:
 def _compile_glob(pattern: str) -> tuple[re.Pattern[str] | None, ...]:
     p = PurePath(pattern)
     if p.anchor: raise NotImplementedError(f"Non-relative pattern: {pattern!r}")
-    if not p.parts: raise ValueError(f"Unacceptable pattern: {pattern!r}")
+    if not p.parts or ".." in p.parts: raise ValueError(f"Unacceptable pattern: {pattern!r}")
     if pattern.endswith(_GLOB_SEPS): return ()
     segs: list[re.Pattern[str] | None] = []
     for seg in p.parts:
@@ -195,14 +195,21 @@ def _replace_retry(tmp: Path, path: Path) -> None:
         try: os.replace(tmp, path); return
         except PermissionError:
             if attempt == 3: raise
+def _unlink_retry(tmp: Path) -> None:
+    for attempt in range(4):
+        if attempt: time.sleep(0.01)
+        try: tmp.unlink(missing_ok=True); return
+        except PermissionError: pass
+        except OSError: return
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
+    tmp, published = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"), False
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as fh: fh.write(text); fh.flush()
         _replace_retry(tmp, path)
+        published = True
     finally:
-        with contextlib.suppress(OSError): tmp.unlink()
+        if not published: _unlink_retry(tmp)
 _ENTRY_INTS, _SEC_INTS = ("mtime_ns", "size", "ts_ns", "line_count"), ("level", "line", "end_line")
 def _valid_sec(s: Any) -> bool:
     return isinstance(s, dict) and isinstance(s.get("key"), str) and isinstance(s.get("heading"), str) and isinstance(s.get("signals"), dict) and all(type(s.get(k)) is int for k in _SEC_INTS)
@@ -247,8 +254,17 @@ def _collect_entries(root: str | os.PathLike[str], paths: Iterable[str] | None, 
         if _in_root_no_reparse(root_path, cand) is None: raise ValueError(f"path escapes root or crosses symlink/junction: {rel!r}")
         full = cand.resolve(strict=True); st = os.stat(full); out.append((rel_posix, str(full), st.st_mtime_ns, st.st_size, st.st_ctime_ns if _IS_POSIX else 0))
     return out, False
+class _AbsentRead(Exception): pass
+def _read_bytes(path: str | os.PathLike[str]) -> bytes:
+    try: return Path(path).read_bytes()
+    except NotADirectoryError as err: raise _AbsentRead(err) from None
+    except FileNotFoundError as err:
+        if not _is_absent(err): raise
+        try: os.lstat(path)
+        except OSError as st_err: raise (_AbsentRead(err) if _is_absent(st_err) else st_err) from None
+        raise
 def _read_and_parse(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cache: DocCache | None, granularity: str, include_text: bool, *, raw: bytes | None = None, sha: str | None = None, ctime_ns: int = 0) -> tuple[dict[str, Any], str | None, list[str] | None]:
-    raw = Path(abs_path).read_bytes() if raw is None else raw
+    raw = _read_bytes(abs_path) if raw is None else raw
     sha = hashlib.sha256(raw).hexdigest() if sha is None else sha
     text = raw.decode("utf-8")
     need_secs, need_doc = (cache is not None or granularity == "section"), (cache is not None or granularity == "document")
@@ -259,7 +275,7 @@ def _read_and_parse(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cac
 def _check_racy(cache: DocCache, rel_posix: str, abs_path: str, mtime_ns: int, size: int, ctime_ns: int = 0) -> tuple[dict[str, Any] | None, bytes | None, str | None]:
     ent = cache.entries.get(rel_posix)
     if not isinstance(ent, dict) or ent.get("mtime_ns") != mtime_ns or ent.get("size") != size: return None, None, None
-    raw = Path(abs_path).read_bytes(); sha = hashlib.sha256(raw).hexdigest()
+    raw = _read_bytes(abs_path); sha = hashlib.sha256(raw).hexdigest()
     if ent.get("sha256") != sha: return None, raw, sha
     cache.hits += 1; now = time.time_ns()
     if now - mtime_ns >= _RACY_NS and (not _IS_POSIX or now - ctime_ns >= _RACY_NS):
@@ -269,7 +285,7 @@ def _check_racy(cache: DocCache, rel_posix: str, abs_path: str, mtime_ns: int, s
 def _load_entry(rel_posix: str, abs_path: str, mtime_ns: int, size: int, cache: DocCache | None, granularity: str, include_text: bool, ctime_ns: int = 0) -> tuple[dict[str, Any], str | None, list[str] | None, list[str] | None]:
     raw, sha = None, None
     if include_text:
-        raw = Path(abs_path).read_bytes(); sha = hashlib.sha256(raw).hexdigest()
+        raw = _read_bytes(abs_path); sha = hashlib.sha256(raw).hexdigest()
         cached = cache.get(rel_posix, mtime_ns, size, sha=sha) if cache is not None else None
         if cached is not None:
             text = raw.decode("utf-8")
@@ -312,11 +328,10 @@ def doc_units(root: str | os.PathLike[str], paths: Iterable[str] | None = None, 
     units: dict[str, dict[str, Any]] = {}
     for rel_posix, abs_path, mtime_ns, size, ctime_ns in discovered:
         try: entry, text, raw_lines, sec_texts = _load_entry(rel_posix, abs_path, mtime_ns, size, cache, granularity, include_text, ctime_ns)
-        except OSError as err:
-            if paths is None and _is_absent(err):
-                if cache is not None: cache.entries.pop(rel_posix, None)
-                continue
-            raise
+        except _AbsentRead as absent:
+            if paths is not None: raise absent.args[0] from None
+            if cache is not None: cache.entries.pop(rel_posix, None)
+            continue
         if granularity == "section": _emit_sections(units, rel_posix, entry, raw_lines, sec_texts, include_text); continue
         units[rel_posix] = {"file": rel_posix, "line": 1, "end_line": max(1, entry["line_count"]), "heading": os.path.basename(rel_posix), "sha256": entry["sha256"], "signals": _copy_signals(entry["signals"]), **({"text": text or ""} if include_text else {})}
     return units
@@ -482,7 +497,8 @@ def _validate_citation(root_path: Path | None, citation: Mapping[str, Any]) -> s
     if type(start) is not int or type(end) is not int or start < 1 or end < start: raise ValueError(f"invalid citation span: start={start!r}, end={end!r}")
     resolved = _safe_cited_path(root_path, citation.get("file"))
     if not resolved.is_file(): return None
-    raw = resolved.read_bytes(); sha = hashlib.sha256(raw).hexdigest()
+    try: raw = _read_bytes(resolved); sha = hashlib.sha256(raw).hexdigest()
+    except _AbsentRead: return None
     if sha == citation["file_sha256"] and end > max(1, len(_split_lines(raw.decode("utf-8")))): raise ValueError(f"citation end {end} exceeds file line count for {citation.get('file')!r}")
     return sha
 def _load_ledger(ledger_path: Path) -> tuple[dict[str, Any], list[Any]]:
