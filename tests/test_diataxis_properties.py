@@ -751,11 +751,18 @@ class TestDiataxisProperties(unittest.TestCase):
             out_path = root / "ledger.json"
             dj.export_adjudications(rev_a, out_path, Q=Q, root=root)
             old_bytes = out_path.read_bytes()
-            real_write_text = Path.write_text
-            def _partial_fail(self_p: Path, data: str, *a: object, **k: object) -> int:
-                real_write_text(self_p, data[:20], *a, **k)
-                raise OSError("simulated disk full mid-write")
-            with patch.object(Path, "write_text", _partial_fail):
+            real_open = Path.open
+            class _PartialFailStream:
+                def __init__(self, stream: object) -> None: self._s = stream
+                def __enter__(self) -> "_PartialFailStream": self._s.__enter__(); return self
+                def __exit__(self, *a: object) -> object: return self._s.__exit__(*a)
+                def write(self, data: str) -> int:
+                    self._s.write(data[:20]); self._s.flush()
+                    raise OSError("simulated disk full mid-write")
+            def _partial_open(self_p: Path, mode: str = "r", *a: object, **k: object) -> object:
+                st = real_open(self_p, mode, *a, **k)
+                return _PartialFailStream(st) if (self_p.parent == out_path.parent and "w" in mode) else st
+            with patch.object(Path, "open", _partial_open):
                 with self.assertRaises(OSError):
                     dj.export_adjudications(rev_b, out_path, Q=Q, root=root)
             self.assertEqual(out_path.read_bytes(), old_bytes)
@@ -881,6 +888,684 @@ class TestDiataxisProperties(unittest.TestCase):
             self.assertEqual(fail_calls[0], 4)
             self.assertEqual(target.read_text(encoding="utf-8"), '{"v": 1}\n')
             self.assertEqual(list(root.glob("*.tmp")), [])
+
+    def test_r5_write_crash_consistency_matrix(self) -> None:
+        import contextlib, errno, stat
+        from unittest.mock import patch
+        import evidence as ev
+        faults = (
+            ("PermissionError", lambda: PermissionError(errno.EACCES, "denied")),
+            ("EIO", lambda: OSError(errno.EIO, "i/o error")),
+            ("ENOSPC", lambda: OSError(errno.ENOSPC, "no space")),
+        )
+        old_bytes, new_bytes = b'{"version":1,"old":true}\n', b'{"version":2,"new":"complete-payload"}\n'
+        violations: list[str] = []
+        matrix_cases = 0
+
+        def _cleanup_ro(root: Path) -> None:
+            for p in root.rglob("*"):
+                with contextlib.suppress(OSError):
+                    os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+
+        # --- Part A: _atomic_write ordinal fault matrix (existing old bytes & absent destination) ---
+        def _run_atomic_traced(has_old: bool, fault_at: int | None, fault_fn: object, persistent_replace: bool = False) -> tuple[list[str], str, bytes | None, list[str]]:
+            calls: list[str] = []
+            real_open, real_replace, real_unlink = Path.open, os.replace, Path.unlink
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                target = root / "state.json"
+                if has_old:
+                    target.write_bytes(old_bytes)
+
+                def _step(kind: str, on_fault: object = None) -> None:
+                    idx = len(calls)
+                    calls.append(kind)
+                    if fault_at is not None and (idx == fault_at or (persistent_replace and kind == "os.replace" and idx >= fault_at)):
+                        if on_fault is not None:
+                            on_fault()
+                        raise fault_fn()
+
+                class _StreamProxy:
+                    def __init__(self, inner: object) -> None:
+                        self._s = inner
+                        self._closed = False
+                    def __enter__(self) -> "_StreamProxy":
+                        self._s.__enter__()
+                        return self
+                    def __exit__(self, et: object, ev_: object, tb: object) -> object:
+                        res = self._s.__exit__(et, ev_, tb)
+                        if not self._closed:
+                            self._closed = True
+                            if et is None:
+                                _step("stream.close")
+                        return res
+                    def write(self, data: str) -> int:
+                        def _partial() -> None:
+                            self._s.write(data[:5])
+                            self._s.flush()
+                        _step("stream.write", on_fault=_partial)
+                        return self._s.write(data)
+                    def flush(self) -> None:
+                        _step("stream.flush")
+                        return self._s.flush()
+
+                def _w_open(self_p: Path, mode: str = "r", *a: object, **k: object) -> object:
+                    if self_p.parent == root and self_p != target and "w" in mode:
+                        _step("temp.open")
+                        return _StreamProxy(real_open(self_p, mode, *a, **k))
+                    return real_open(self_p, mode, *a, **k)
+
+                def _w_replace(src: object, dst: object) -> None:
+                    _step("os.replace")
+                    return real_replace(src, dst)
+
+                def _w_unlink(self_p: Path, *a: object, **k: object) -> None:
+                    if self_p.parent == root and self_p != target:
+                        _step("temp.unlink")
+                    return real_unlink(self_p, *a, **k)
+
+                outcome = "ok"
+                with patch.object(Path, "open", _w_open), patch.object(os, "replace", _w_replace), patch.object(Path, "unlink", _w_unlink):
+                    try:
+                        dj._atomic_write(target, new_bytes.decode("utf-8"))
+                    except Exception as exc:
+                        outcome = f"exc:{type(exc).__name__}"
+                after = target.read_bytes() if target.exists() else None
+                leftovers = [p.name for p in root.iterdir() if p != target]
+                return calls, outcome, after, leftovers
+
+        for has_old in (True, False):
+            ctrl_calls, ctrl_out, ctrl_after, ctrl_left = _run_atomic_traced(has_old, None, None)
+            self.assertEqual(ctrl_out, "ok")
+            self.assertEqual(ctrl_after, new_bytes)
+            self.assertEqual(ctrl_left, [])
+            self.assertGreaterEqual(len(ctrl_calls), 5)
+            for k, kind in enumerate(ctrl_calls):
+                for fname, ffn in faults:
+                    matrix_cases += 1
+                    _, out, after, left = _run_atomic_traced(has_old, k, ffn)
+                    expected_old = old_bytes if has_old else None
+                    ok = ((out == "ok" and after == new_bytes) or (out.startswith("exc:") and after == expected_old)) and left == []
+                    if not ok:
+                        violations.append(f"atomic has_old={has_old} k={k}({kind}) {fname}: out={out} after={after!r} left={left}")
+            # Persistent PermissionError on os.replace (all 4 retries fail)
+            rep_idx = ctrl_calls.index("os.replace")
+            matrix_cases += 1
+            _, out, after, left = _run_atomic_traced(has_old, rep_idx, faults[0][1], persistent_replace=True)
+            expected_old = old_bytes if has_old else None
+            if not (out == "exc:PermissionError" and after == expected_old and left == []):
+                violations.append(f"atomic persistent_replace has_old={has_old}: out={out} after={after!r} left={left}")
+
+        # --- Part B: evidence._publish ordinal fault matrix (existing old bytes conflict, identical, & absent) ---
+        def _run_publish_traced(mode: str, fault_at: int | None, fault_fn: object) -> tuple[list[str], str, bytes | None, list[str]]:
+            calls: list[str] = []
+            real_open_temp = ev._open_temp_excl
+            real_os_open, real_fdopen, real_fsync = os.open, os.fdopen, os.fsync
+            real_link, real_unlink = os.link, os.unlink
+            real_set_ro = ev._set_readonly_fd
+            real_fchmod = getattr(os, "fchmod", None)
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                (root / "sub").mkdir()
+                target = root / "sub" / "artifact.json"
+                if mode == "old_diff":
+                    target.write_bytes(old_bytes)
+                elif mode == "old_same":
+                    target.write_bytes(new_bytes)
+
+                def _step(kind: str, on_fault: object = None) -> None:
+                    idx = len(calls)
+                    calls.append(kind)
+                    if fault_at is not None and idx == fault_at:
+                        if on_fault is not None:
+                            on_fault()
+                        raise fault_fn()
+
+                class _FdProxy:
+                    def __init__(self, inner: object) -> None:
+                        self._s = inner
+                        self._closed = False
+                    def fileno(self) -> int:
+                        return self._s.fileno()
+                    def __enter__(self) -> "_FdProxy":
+                        self._s.__enter__()
+                        return self
+                    def __exit__(self, et: object, ev_: object, tb: object) -> object:
+                        res = self._s.__exit__(et, ev_, tb)
+                        if not self._closed:
+                            self._closed = True
+                            if et is None:
+                                _step("stream.close")
+                        return res
+                    def write(self, data: bytes) -> int:
+                        def _partial() -> None:
+                            self._s.write(data[:5])
+                            self._s.flush()
+                        _step("stream.write", on_fault=_partial)
+                        return self._s.write(data)
+                    def flush(self) -> None:
+                        _step("stream.flush")
+                        return self._s.flush()
+
+                def _w_open_temp(p: object) -> int:
+                    _step("temp.open")
+                    return real_open_temp(p)
+
+                def _w_os_open(p: object, flags: int, *a: object, **k: object) -> int:
+                    name = os.fspath(p)
+                    if isinstance(name, str) and ".pending-" in name:
+                        _step("temp.open")
+                    return real_os_open(p, flags, *a, **k)
+
+                def _w_fdopen(fd: int, m: str = "r", *a: object, **k: object) -> object:
+                    st = real_fdopen(fd, m, *a, **k)
+                    return _FdProxy(st) if "w" in m else st
+
+                def _w_fsync(fd: int) -> None:
+                    _step("os.fsync")
+                    return real_fsync(fd)
+
+                def _w_link(*a: object, **k: object) -> None:
+                    _step("os.link")
+                    return real_link(*a, **k)
+
+                def _w_unlink(p: object, *a: object, **k: object) -> None:
+                    if ".pending-" in str(p):
+                        _step("temp.unlink")
+                    return real_unlink(p, *a, **k)
+
+                def _w_set_ro(fd: int) -> None:
+                    _step("set_readonly_fd")
+                    return real_set_ro(fd)
+
+                def _w_fchmod(fd: int, m: int) -> None:
+                    _step("os.fchmod")
+                    return real_fchmod(fd, m)
+
+                patches = [
+                    patch.object(ev, "_open_temp_excl", _w_open_temp),
+                    patch.object(os, "open", _w_os_open),
+                    patch.object(os, "fdopen", _w_fdopen),
+                    patch.object(os, "fsync", _w_fsync),
+                    patch.object(os, "link", _w_link),
+                    patch.object(os, "unlink", _w_unlink),
+                    patch.object(ev, "_set_readonly_fd", _w_set_ro),
+                ]
+                if real_fchmod is not None:
+                    patches.append(patch.object(os, "fchmod", _w_fchmod))
+                outcome = "ok"
+                try:
+                    with contextlib.ExitStack() as stk:
+                        for pt in patches:
+                            stk.enter_context(pt)
+                        try:
+                            ev._publish(root, "sub/artifact.json", new_bytes)
+                        except Exception as exc:
+                            outcome = f"exc:{type(exc).__name__}"
+                    after = target.read_bytes() if target.exists() else None
+                    leftovers = [p.name for p in (root / "sub").iterdir() if p != target]
+                    return calls, outcome, after, leftovers
+                finally:
+                    _cleanup_ro(root)
+
+        for mode in ("old_diff", "old_same", "absent"):
+            ctrl_calls, ctrl_out, ctrl_after, ctrl_left = _run_publish_traced(mode, None, None)
+            self.assertEqual(ctrl_left, [], f"publish control {mode} left temps: {ctrl_left}")
+            link_idx = ctrl_calls.index("os.link")
+            # Only inject up through os.link for rollback-to-old/absent; post-link steps already committed complete new_bytes
+            for k, kind in enumerate(ctrl_calls):
+                if kind == "temp.unlink" and k == len(ctrl_calls) - 1:
+                    continue  # injecting fault into the final OS unlink itself prevents OS from removing the temp
+                for fname, ffn in faults:
+                    matrix_cases += 1
+                    _, out, after, left = _run_publish_traced(mode, k, ffn)
+                    if mode == "old_diff":
+                        ok = out.startswith("exc:") and after == old_bytes and left == []
+                    elif mode == "old_same":
+                        ok = ((out == "ok" and after == new_bytes) or (out.startswith("exc:") and after == new_bytes)) and left == []
+                    else:
+                        if k <= link_idx:
+                            ok = out.startswith("exc:") and after is None and left == []
+                        else:
+                            # Post-link immutable artifact holds complete new_bytes (never partial), and temp is cleaned up
+                            ok = out.startswith("exc:") and after == new_bytes and left == []
+                    if not ok:
+                        violations.append(f"publish mode={mode} k={k}({kind}) {fname}: out={out} after={after!r} left={left}")
+
+        self.assertGreaterEqual(matrix_cases, 70)
+        self.assertEqual(violations, [], "\n".join(violations[:10]))
+
+    def test_r5_read_fault_matrix_and_upstream_model(self) -> None:
+        import contextlib, errno, io, shutil, subprocess, types
+        from unittest.mock import patch
+
+        # --- Part A: Upstream v0.3.2 (bcfcada5) parity on root cases and explicit-path case ---
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "repo"
+            (root / "docs").mkdir(parents=True)
+            (root / "docs" / "a.md").write_bytes(b"# Title\n\nBody.\n")
+            missing_root = base / "does-not-exist"
+            file_root = base / "single.md"
+            file_root.write_bytes(b"# File\n")
+
+            self.assertEqual(dj.scan_docs(missing_root), [])
+            self.assertEqual(dj.doc_units(missing_root), {})
+            self.assertEqual(dj.scan_docs(file_root), [])
+            self.assertEqual(dj.doc_units(file_root), {})
+            with self.assertRaises(FileNotFoundError):
+                dj.doc_units(root, paths=["gone.md"])
+
+            # Compare directly against upstream v0.3.2 git blob when git is present
+            git_show = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "show", "bcfcada5:skills/omp-diataxis-jevify/diataxis_jevify.py"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            if git_show.returncode == 0 and git_show.stdout.strip():
+                up = types.ModuleType("_dj_upstream_v032")
+                up.__file__ = str(SKILL_DIR / "diataxis_jevify.py")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    exec(compile(git_show.stdout, "<bcfcada5>", "exec"), up.__dict__)
+                self.assertEqual(dj.scan_docs(missing_root), up.scan_docs(missing_root))
+                self.assertEqual(dj.doc_units(missing_root), up.doc_units(missing_root))
+                self.assertEqual(dj.scan_docs(file_root), up.scan_docs(file_root))
+                self.assertEqual(dj.doc_units(file_root), up.doc_units(file_root))
+                up_exc: type[BaseException] | None = None
+                try:
+                    up.doc_units(root, paths=["gone.md"])
+                except Exception as exc:
+                    up_exc = type(exc)
+                self.assertIs(up_exc, FileNotFoundError)
+                self.assertEqual(
+                    {k: v["sha256"] for k, v in dj.doc_units(root, paths=["docs/a.md"]).items()},
+                    {k: v["sha256"] for k, v in up.doc_units(root, paths=["docs/a.md"]).items()},
+                )
+
+        # --- Part B: Mechanically enumerated read-side OS call ordinal matrix ---
+        def _mk_win53() -> OSError:
+            err = FileNotFoundError(errno.ENOENT, "bad netpath")
+            try:
+                err.winerror = 53  # type: ignore[attr-defined]
+            except AttributeError:
+                err = FileNotFoundError(errno.ENOENT, "bad netpath", None, 53)
+            return err
+
+        fault_specs = (
+            ("absent_enoent", True, lambda: FileNotFoundError(errno.ENOENT, "vanished")),
+            ("absent_notdir", True, lambda: NotADirectoryError(errno.ENOTDIR, "not a dir")),
+            ("fault_eio", False, lambda: OSError(errno.EIO, "i/o error")),
+            ("fault_eacces", False, lambda: PermissionError(errno.EACCES, "denied")),
+            ("fault_win53", False, _mk_win53),
+        )
+
+        def _build_fixture(root: Path) -> None:
+            (root / "docs" / "sub").mkdir(parents=True)
+            (root / "top.md").write_bytes(b"# Top\n")
+            (root / "notes.txt").write_bytes(b"plain\n")
+            (root / "docs" / "a.md").write_bytes(b"# A\n")
+            (root / "docs" / "sub" / "b.md").write_bytes(b"# B\n")
+
+        def _run_mode(root: Path, mode: str) -> object:
+            if mode == "scan":
+                return dj.scan_docs(root)
+            if mode == "units_text":
+                return sorted(dj.doc_units(root, include_text=True))
+            if mode == "units_notext":
+                return sorted(dj.doc_units(root, include_text=False))
+            if mode == "units_racy":
+                cache = dj.DocCache(None)
+                dj.doc_units(root, cache=cache, include_text=False)
+                return sorted(dj.doc_units(root, cache=cache, include_text=False))
+            if mode == "explicit_paths":
+                return sorted(dj.doc_units(root, paths=["docs/a.md"], include_text=True))
+            raise AssertionError(mode)
+
+        def _run_traced(root: Path, mode: str, fault_at: int | None, fault_fn: object) -> tuple[list[tuple[str, str, bool, bool]], tuple[str, object]]:
+            root_abs = os.path.normcase(os.path.abspath(root))
+            # Pre-warm cache outside trace for units_racy
+            warm_cache = None
+            if mode == "units_racy":
+                warm_cache = dj.DocCache(None)
+                dj.doc_units(root, cache=warm_cache, include_text=False)
+                for ent in warm_cache.entries.values():
+                    ent["ts_ns"] = max(ent["mtime_ns"], ent.get("ctime_ns", 0))
+            calls: list[tuple[str, str, bool, bool]] = []
+            real_stat, real_lstat, real_scandir, real_read_bytes = os.stat, os.lstat, os.scandir, Path.read_bytes
+
+            def _norm(p: object) -> str:
+                return os.path.normcase(os.path.abspath(os.fspath(p)))
+
+            def _step(kind: str, p: object, is_dir: bool) -> None:
+                np = _norm(p)
+                is_root = np == root_abs
+                idx = len(calls)
+                calls.append((kind, os.path.abspath(os.fspath(p)), is_root, is_dir))
+                if fault_at is not None and idx == fault_at:
+                    raise fault_fn()
+
+            class _EntryProxy:
+                def __init__(self, inner: os.DirEntry[str]) -> None:
+                    self._e = inner
+                    self.name = inner.name
+                    self.path = inner.path
+                def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                    is_d = self._e.is_dir(follow_symlinks=False)
+                    _step("dirent.stat", self._e.path, is_d)
+                    return self._e.stat(follow_symlinks=follow_symlinks)
+                def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                    return self._e.is_dir(follow_symlinks=follow_symlinks)
+                def is_junction(self) -> bool:
+                    return self._e.is_junction() if hasattr(self._e, "is_junction") else False
+
+            class _ScandirProxy:
+                def __init__(self, dpath: object) -> None:
+                    self._dpath = dpath
+                    _step("scandir.open", dpath, True)
+                    self._it = real_scandir(dpath)
+                    self._iter_obj = None
+                def __enter__(self) -> "_ScandirProxy":
+                    self._iter_obj = self._it.__enter__()
+                    return self
+                def __exit__(self, *a: object) -> object:
+                    return self._it.__exit__(*a)
+                def __iter__(self) -> "_ScandirProxy":
+                    return self
+                def __next__(self) -> _EntryProxy:
+                    entry = next(self._iter_obj)
+                    _step("scandir.next", self._dpath, True)
+                    return _EntryProxy(entry)
+
+            def _w_stat(p: object, *a: object, **k: object) -> os.stat_result:
+                import stat as _st
+                res = real_stat(p, *a, **k)
+                _step("os.stat", p, _st.S_ISDIR(res.st_mode))
+                return res
+
+            def _w_lstat(p: object, *a: object, **k: object) -> os.stat_result:
+                import stat as _st
+                res = real_lstat(p, *a, **k)
+                _step("os.lstat", p, _st.S_ISDIR(res.st_mode))
+                return res
+
+            def _w_read_bytes(self_p: Path) -> bytes:
+                _step("read_bytes", self_p, False)
+                return real_read_bytes(self_p)
+
+            with patch.object(os, "stat", _w_stat), patch.object(os, "lstat", _w_lstat), patch.object(os, "scandir", _ScandirProxy), patch.object(Path, "read_bytes", _w_read_bytes):
+                try:
+                    if mode == "scan":
+                        val: object = dj.scan_docs(root)
+                    elif mode == "units_text":
+                        val = sorted(dj.doc_units(root, include_text=True))
+                    elif mode == "units_notext":
+                        val = sorted(dj.doc_units(root, include_text=False))
+                    elif mode == "units_racy":
+                        val = sorted(dj.doc_units(root, cache=warm_cache, include_text=False))
+                    else:
+                        val = sorted(dj.doc_units(root, paths=["docs/a.md"], include_text=True))
+                    return calls, ("ok", val)
+                except OSError as exc:
+                    return calls, ("exc", type(exc).__name__)
+
+        def _real_delete_oracle(mode: str, rel_to_delete: str) -> object:
+            with tempfile.TemporaryDirectory() as td2:
+                r2 = Path(td2)
+                _build_fixture(r2)
+                victim = r2 / rel_to_delete
+                if victim.is_dir():
+                    shutil.rmtree(victim)
+                elif victim.exists():
+                    victim.unlink()
+                return _run_mode(r2, mode)
+
+        disagreements: list[str] = []
+        read_matrix = 0
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _build_fixture(root)
+            for mode in ("scan", "units_text", "units_notext", "units_racy", "explicit_paths"):
+                ctrl_calls, ctrl_res = _run_traced(root, mode, None, None)
+                self.assertEqual(ctrl_res[0], "ok", f"control failed for {mode}: {ctrl_res}")
+                self.assertGreater(len(ctrl_calls), 0)
+                for k, (kind, fpath, is_root, is_dir) in enumerate(ctrl_calls):
+                    try:
+                        rel = Path(fpath).relative_to(root).as_posix() if not is_root else ""
+                    except ValueError:
+                        rel = fpath
+                    for fname, is_absent, ffn in fault_specs:
+                        read_matrix += 1
+                        _, got = _run_traced(root, mode, k, ffn)
+                        if mode == "explicit_paths":
+                            want: tuple[str, object] = ("exc", None)
+                        elif is_root:
+                            want = ("ok", [])
+                        elif kind in ("scandir.open", "scandir.next"):
+                            want = ("ok", _real_delete_oracle(mode, rel))
+                        elif kind == "dirent.stat":
+                            want = ("ok", _real_delete_oracle(mode, rel)) if (is_absent or is_dir) else ("exc", None)
+                        elif kind == "read_bytes":
+                            want = ("ok", _real_delete_oracle(mode, rel)) if is_absent else ("exc", None)
+                        else:
+                            want = ("exc", None)
+                        if want[0] == "exc":
+                            if got[0] != "exc":
+                                disagreements.append(f"{mode} k={k}({kind} {rel or '<root>'} dir={is_dir}) {fname}: want exc, got {got}")
+                        elif got != want:
+                            disagreements.append(f"{mode} k={k}({kind} {rel or '<root>'} dir={is_dir}) {fname}: want {want}, got {got}")
+
+        self.assertGreaterEqual(read_matrix, 200)
+        self.assertEqual(disagreements, [], "\n".join(disagreements[:10]))
+
+    def test_r5_differential_glob_oracle_313_314(self) -> None:
+        import hashlib, json, subprocess
+        rng = random.Random(20261205)
+        skip = set(dj.DEFAULT_SKIP_DIRS)
+        # Every glob syntax class: trailing seps, native seps (POSIX \), plain/** vs file plain,
+        # every ** placement, empty/dot segments, absolute/anchored, .., unclosed [, []], [!], ranges, case, skip dirs
+        fixed_pats = [
+            "", ".", "./", "./.", "././", ".//", "/", "/docs/*.md", "//a/b", "///",
+            "docs/", "docs/a.md/", "docs/*.md/", "docs/[ab].md/", "docs/**/", "**/", "docs//", "docs/./", "./docs/",
+            "docs/a.md/.", "docs/.", "docs/./a.md", "./docs/a.md", "docs//a.md", "docs//**", "docs//**/a.md", "**//a.md",
+            "**", "**/**", "docs/**", "docs/**/**", "plain/**", "plain/**/**", "**/a.md", "docs/**/a.md", "**/sub/**/e.md",
+            "docs/a**a.md", "docs/**.md", "docs/a**.md", "docs/***.md", "docs/a**b**c.md",
+            "docs/[ab].md", "docs/[!a].md", "docs/[a-c].md", "docs/[c-a].md", "docs/[]].md", "docs/[!]].md", "docs/[]a].md",
+            "docs/[a-].md", "docs/[-a].md", "docs/[!-a].md", "docs/[[]a].md", "docs/[[].md", "docs/[*].md", "docs/[?].md",
+            "docs/[a", "docs/[!a", "docs/[a-z", "docs/[", "docs/[]", "docs/[!]",
+            "docs/A.MD", "docs/[A-C].md", "docs/[a-c].MD", "Docs/*.md", "docs/É.md", "docs/é.md",
+            "*.md", ".*.md", "**/*.md", "**/.x.md", "docs/foo+bar.md", "plain", "docs/b.md", "docs/b.md/**",
+            "docs/sub/**", "**/docs/**", "docs/node_modules/*.md", "**/node_modules/**",
+        ]
+        if os.name == "nt":
+            fixed_pats += ["\\", "\\docs\\*.md", "C:a.md", "C:/a.md", "C:\\a.md", ".\\", "docs\\", "docs\\a.md\\", "docs\\a.md", "docs\\*.md", "docs\\**\\*.md"]
+        else:
+            fixed_pats += ["\\", "docs\\", r"docs/a\b.md", "docs/a/b.md", r"docs/a\\", r"docs/[\].md", "C:a.md"]
+
+        seg_pool = ["*", "?", "*.md", "*.MD", "[ab].md", "[!a].md", "[a-c].md", "[]].md", "a**a.md", "**.md", "docs", "Docs", "sub", "Sub", "b.md", "**", ".", "plain"]
+        def _gen_pats(k: int) -> list[str]:
+            out: list[str] = []
+            for _ in range(k):
+                parts = [rng.choice(seg_pool) for _ in range(rng.randint(1, 3))]
+                pat = "/".join(parts)
+                if rng.random() < 0.15:
+                    pat = "./" + pat
+                if rng.random() < 0.15:
+                    pat = pat + "/"
+                if os.name == "nt" and rng.random() < 0.2:
+                    pat = pat.replace("/", "\\")
+                out.append(pat)
+            return out
+
+        oracle_code = (
+            "import hashlib, json, sys\n"
+            "from pathlib import Path\n"
+            "spec = json.loads(sys.stdin.read())\n"
+            "skip = set(spec['skip'])\n"
+            "out = []\n"
+            "for item in spec['cases']:\n"
+            "    r = Path(item['root'])\n"
+            "    row = {}\n"
+            "    for pat in item['pats']:\n"
+            "        try:\n"
+            "            files = {}\n"
+            "            for q in r.glob(pat):\n"
+            "                if not q.is_file(): continue\n"
+            "                rel = q.relative_to(r).as_posix()\n"
+            "                if any(s in skip for s in rel.split('/')[:-1]): continue\n"
+            "                files[rel] = hashlib.sha256(q.read_bytes()).hexdigest()\n"
+            "            row[pat] = {'files': dict(sorted(files.items()))}\n"
+            "        except Exception as e:\n"
+            "            row[pat] = {'exc': type(e).__name__}\n"
+            "    out.append(row)\n"
+            "print(json.dumps(out))\n"
+        )
+
+        def _norm_map(m: dict[str, str]) -> dict[str, str]:
+            return {os.path.normcase(k): v for k, v in m.items()} if os.name == "nt" else m
+
+        def _is_313_only(pat: str) -> bool:
+            from pathlib import PurePath
+            p = PurePath(pat)
+            if not p.anchor and not p.parts:
+                return True
+            segs = [s for s in (pat.replace("\\", "/") if os.name == "nt" else pat).split("/") if s and s != "."]
+            return (bool(segs) and segs[-1] == "**") or any("**" in s and s != "**" for s in segs)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "outside.md").write_bytes(b"# Outside secret\n")
+            cases_spec: list[dict[str, object]] = []
+            roots: list[Path] = []
+            for trial in range(4):
+                r = base / f"t{trial}"
+                roots.append(r)
+                (r / "docs" / "sub" / "deep").mkdir(parents=True)
+                (r / "docs" / "b.md").mkdir()
+                (r / "docs" / "node_modules").mkdir()
+                (r / ".hid").mkdir()
+                (r / "plain").write_bytes(f"# plain {trial}\n".encode())
+                (r / "a.md").write_bytes(f"# root a {trial}\n".encode())
+                (r / ".x.md").write_bytes(f"# dot {trial}\n".encode())
+                (r / ".hid" / "h.md").write_bytes(f"# hid {trial}\n".encode())
+                (r / "docs" / "b.md" / "inb.md").write_bytes(f"# inb {trial}\n".encode())
+                (r / "docs" / "node_modules" / "skip.md").write_bytes(b"# skip\n")
+                (r / "docs" / "sub" / "e.md").write_bytes(f"# sub e {trial}\n".encode())
+                (r / "docs" / "sub" / "deep" / "a.md").write_bytes(f"# deep a {trial}\n".encode())
+                fnames = ["a.md", "c.md", "A.MD", "aXa.md", "aXbYc.md", "].md", "[a", "[!a", "[a-z", "[", "[]", "[!]", "[.md", "-.md", "É.md", "foo+bar.md", ".x.md"]
+                for idx, n in enumerate(fnames if trial == 0 else rng.sample(fnames, k=10)):
+                    p = r / "docs" / n
+                    if not p.exists():
+                        try:
+                            p.write_bytes(f"# {n} {trial} {idx}\n".encode())
+                        except OSError:
+                            pass
+                if os.name != "nt":
+                    (r / "docs" / "a").mkdir(exist_ok=True)
+                    (r / "docs" / "a" / "b.md").write_bytes(f"# nested alias {trial}\n".encode())
+                    (r / "docs" / r"a\b.md").write_bytes(f"# literal backslash {trial}\n".encode())
+                    (r / "docs" / "a\\").write_bytes(f"# trail bs {trial}\n".encode())
+                    (r / "docs" / r"\.md").write_bytes(f"# bs md {trial}\n".encode())
+                    (r / "\\").write_bytes(b"# root bs\n")
+                    (r / "docs\\").write_bytes(b"# root docs bs\n")
+                    (r / "C:a.md").write_bytes(b"# posix colon\n")
+                pats = list(dict.fromkeys(fixed_pats + _gen_pats(35)))
+                cases_spec.append({"root": str(r), "pats": pats})
+
+            # Security check: .. never escapes root
+            for pat in ("..", "../outside.md", "docs/../../outside.md", "**/../outside.md"):
+                self.assertEqual(dj.scan_docs(roots[0], globs=[pat]), [], f"escape pattern returned files: {pat!r}")
+                self.assertEqual(dj.doc_units(roots[0], globs=[pat], include_text=False), {})
+
+            # Evaluate fork once for all (trial, pat)
+            got_all: list[dict[str, dict[str, object]]] = []
+            total_cases = 0
+            for item in cases_spec:
+                r = Path(str(item["root"]))
+                row: dict[str, dict[str, object]] = {}
+                for pat in item["pats"]:  # type: ignore[union-attr]
+                    total_cases += 1
+                    try:
+                        sc = dj.scan_docs(r, globs=[pat])
+                        du = dj.doc_units(r, globs=[pat], include_text=True)
+                        self.assertEqual(sc, sorted(du), f"scan!=units for {pat!r}")
+                        row[pat] = {"files": {k: u["sha256"] for k, u in sorted(du.items())}}
+                    except Exception as exc:
+                        row[pat] = {"exc": type(exc).__name__}
+                got_all.append(row)
+
+            # Oracle 1: real Python 3.13+ and 3.14+ subprocesses when present (no hardcoded personal paths)
+            import shutil
+            home = Path.home()
+            candidates: list[tuple[str, Path]] = []
+            for idx_e, raw_e in enumerate(filter(None, os.environ.get("DIATAXIS_GLOB_ORACLES", "").split(os.pathsep))):
+                candidates.append((f"env{idx_e}", Path(raw_e)))
+            if os.name == "nt":
+                candidates.extend([
+                    ("py313", home / "AppData/Roaming/uv/python/cpython-3.13-windows-x86_64-none/python.exe"),
+                    ("py314", home / "AppData/Local/Programs/Python/Python314/python.exe"),
+                ])
+            for ver in ("3.13", "3.14"):
+                found_py = shutil.which(f"python{ver}")
+                if found_py:
+                    candidates.append((f"which{ver}", Path(found_py)))
+            seen_exes: set[str] = set()
+            ext_oracles: list[tuple[str, Path]] = []
+            for label, exe in candidates:
+                if exe.is_file():
+                    key_e = os.path.normcase(str(exe.resolve()))
+                    if key_e not in seen_exes:
+                        seen_exes.add(key_e)
+                        ext_oracles.append((label, exe))
+            payload = json.dumps({"skip": sorted(skip), "cases": cases_spec})
+            mismatches: list[str] = []
+            ext_checked = 0
+            for label, exe in ext_oracles:
+                ext_checked += 1
+                proc = subprocess.run([str(exe), "-B", "-c", oracle_code], input=payload, capture_output=True, text=True, encoding="utf-8", check=True)
+                want_all = json.loads(proc.stdout)
+                for t_idx, (got_row, want_row) in enumerate(zip(got_all, want_all)):
+                    for pat, got_v in got_row.items():
+                        want_v = want_row[pat]
+                        if "exc" in want_v or "exc" in got_v:
+                            if got_v != want_v:
+                                mismatches.append(f"{label} t={t_idx} {pat!r}: got={got_v} want={want_v}")
+                        elif _norm_map(got_v["files"]) != _norm_map(want_v["files"]):  # type: ignore[arg-type]
+                            mismatches.append(f"{label} t={t_idx} {pat!r}: got={got_v['files']} want={want_v['files']}")
+
+            # Oracle 2: in-process Path.glob for non-3.13-only classes + exact 3.13 checks for 3.13-only classes
+            for t_idx, item in enumerate(cases_spec):
+                r = Path(str(item["root"]))
+                for pat in item["pats"]:  # type: ignore[union-attr]
+                    got_v = got_all[t_idx][pat]
+                    if sys.version_info >= (3, 13) or not _is_313_only(pat):
+                        try:
+                            files = {}
+                            for q in r.glob(pat):
+                                if not q.is_file():
+                                    continue
+                                rel = q.relative_to(r).as_posix()
+                                if any(s in skip for s in rel.split("/")[:-1]):
+                                    continue
+                                files[rel] = hashlib.sha256(q.read_bytes()).hexdigest()
+                            want_v: dict[str, object] = {"files": dict(sorted(files.items()))}
+                        except Exception as exc:
+                            want_v = {"exc": type(exc).__name__}
+                        if "exc" in want_v or "exc" in got_v:
+                            if got_v != want_v:
+                                mismatches.append(f"inproc t={t_idx} {pat!r}: got={got_v} want={want_v}")
+                        elif _norm_map(got_v["files"]) != _norm_map(want_v["files"]):  # type: ignore[arg-type]
+                            mismatches.append(f"inproc t={t_idx} {pat!r}: got={got_v['files']} want={want_v['files']}")
+                # Recorded 3.13 contract checks on 3.11/3.12 (also verified by 3.13/3.14 subprocesses above)
+                self.assertEqual(got_all[t_idx]["plain/**"], {"files": {}})
+                self.assertEqual(got_all[t_idx]["docs/a**a.md"], got_all[t_idx]["docs/a*a.md"] if "docs/a*a.md" in got_all[t_idx] else {"files": {k: u["sha256"] for k, u in sorted(dj.doc_units(r, globs=["docs/a*a.md"]).items())}})
+                for bad_empty in ("", ".", "./", "./.", "././", ".//"):
+                    self.assertEqual(got_all[t_idx][bad_empty], {"exc": "ValueError"}, f"empty/dot {bad_empty!r}")
+                for dir_only in ("docs/", "docs/a.md/", "docs/*.md/", "docs/[ab].md/", "docs/**/", "**/"):
+                    self.assertEqual(got_all[t_idx][dir_only], {"files": {}}, f"dir-only {dir_only!r}")
+
+            if ext_oracles:
+                self.assertEqual(ext_checked, len(ext_oracles))
+            self.assertGreaterEqual(total_cases, 400)
+            self.assertEqual(mismatches, [], "\n".join(mismatches[:10]))
 
 
 if __name__ == "__main__":
