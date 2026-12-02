@@ -1,0 +1,39 @@
+name: Bench boat runner sizes
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref whose CI jobs are timed
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test ${{ matrix.size }} py${{ matrix.python }} r${{ matrix.rep }}
+    runs-on: ${{ matrix.size }}
+    strategy:
+      fail-fast: false
+      matrix:
+        size: [boat-small, boat, boat-large, boat-xlarge]
+        python: ["3.10", "3.14"]
+        rep: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Compile skill modules
+        run: python -m py_compile skills/omp-diataxis-jevify/*.py
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+      - name: Install with setup.sh into a scratch directory
+        run: |
+          target="$RUNNER_TEMP/skills"
+          sh setup.sh "$target"
+          test -f "$target/omp-diataxis-jevify/SKILL.md"
+          test -f "$target/diataxis/SKILL.md"

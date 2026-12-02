@@ -18,8 +18,8 @@ jobs:
       matrix:
         # Oldest and newest supported Python; setup.sh is exercised by the install step below.
         include:
-          - { os: boat-small, python: "3.10" }
-          - { os: boat-small, python: "3.14" }
+          - { os: boat-large, python: "3.10" }
+          - { os: boat-large, python: "3.14" }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -42,7 +42,7 @@ jobs:
 
   package:
     name: Packed package
-    runs-on: boat-small
+    runs-on: boat-large
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
