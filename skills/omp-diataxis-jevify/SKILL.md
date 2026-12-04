@@ -3,7 +3,7 @@ name: omp-diataxis-jevify
 description: "Diátaxis rubric-first documentation classification, doc-set auditing, anti-pattern detection, mixed-mode split planning, and doc-to-contract drift review built on omp-jevify (jv) and vendoring keithpatton/diataxis-agent-skill. Enforces quadrant purity across tutorials, how-to guides, reference, and explanation with deterministic pre-checks, frozen rubrics, source-bound review inboxes, and refusal-as-success. Use when auditing a docs folder, classifying docs by Diátaxis quadrant, restructuring mixed-mode docs, checking documentation drift against code, or gating new doc generation."
 license: CC-BY-SA-4.0
 metadata:
-  version: 0.3.2
+  version: 0.4.0
   upstream_jevify: https://github.com/ericjuta/omp-jevify/tree/main/skills/jevify
   upstream_diataxis: https://github.com/keithpatton/diataxis-agent-skill
 ---
