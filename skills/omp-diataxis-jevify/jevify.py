@@ -44,6 +44,16 @@ def _jv_module(name):
         _JV_MODULES[name] = module
     return _JV_MODULES[name]
 
+def _jv_split_lines(text):
+    """Split on LF/CRLF/CR only (stripping leading UTF-8 BOM, never U+2028/U+2029/VT/FF/NEL)."""
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    if not text:
+        return []
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
+
 
 class _JvRows(list):
     """Rows with the receipt from their own run, including runs with no returned rows."""
@@ -96,6 +106,36 @@ class _JvBundle:
             raise RuntimeError("durable jevify bundles need POSIX flock") from error
         return fcntl
 
+    @classmethod
+    def _lock_fd(cls, fd, *, blocking=False):
+        if _jv_sys.platform == "win32":
+            import errno as _jv_errno
+            import msvcrt as _jv_msvcrt
+            while True:
+                _jv_os.lseek(fd, 0, _jv_os.SEEK_SET)
+                try:
+                    _jv_msvcrt.locking(fd, _jv_msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError as error:
+                    if error.errno in (_jv_errno.EACCES, _jv_errno.EDEADLK, _jv_errno.EAGAIN):
+                        if not blocking:
+                            raise BlockingIOError("bundle lock held") from None
+                        _jv_time.sleep(0.01)
+                        continue
+                    raise
+        fcntl = cls._flock()
+        fcntl.flock(fd, fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB))
+
+    @classmethod
+    def _unlock_fd(cls, fd):
+        if _jv_sys.platform == "win32":
+            import msvcrt as _jv_msvcrt
+            _jv_os.lseek(fd, 0, _jv_os.SEEK_SET)
+            _jv_msvcrt.locking(fd, _jv_msvcrt.LK_UNLCK, 1)
+            return
+        fcntl = cls._flock()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
     @staticmethod
     def host():
         """Host identity recorded with each host batch. The boot ID bounds one host session."""
@@ -112,13 +152,12 @@ class _JvBundle:
 
     def acquire(self, *, wait=0.0):
         """Take the exclusive lock, polling for up to `wait` seconds before refusing a live owner."""
-        fcntl = self._flock()
         self.path.mkdir(parents=True, exist_ok=True)
         fd = _jv_os.open(self.path / self.LOCK, _jv_os.O_RDWR | _jv_os.O_CREAT, 0o600)
         deadline = _jv_time.monotonic() + wait
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock_fd(fd, blocking=False)
                 break
             except OSError as error:
                 if not isinstance(error, BlockingIOError):
@@ -129,10 +168,19 @@ class _JvBundle:
                     raise RuntimeError(f"bundle {self.path} is owned by a live run; wait for it to exit "
                                        "or resume after it has exited") from None
                 _jv_time.sleep(0.02)
-        record = _jv_json.dumps({**self.host(), "acquired": round(_jv_time.time(), 3)}, sort_keys=True)
-        _jv_os.ftruncate(fd, 0)
-        _jv_os.write(fd, record.encode("utf-8"))
-        _jv_os.fsync(fd)
+        try:
+            record = _jv_json.dumps({**self.host(), "acquired": round(_jv_time.time(), 3)}, sort_keys=True)
+            _jv_os.ftruncate(fd, 0)
+            _jv_os.write(fd, record.encode("utf-8"))
+            _jv_os.fsync(fd)
+        except BaseException:
+            try:
+                self._unlock_fd(fd)
+            except OSError:
+                pass
+            finally:
+                _jv_os.close(fd)
+            raise
         self._fd = fd
 
     def release(self):
@@ -140,8 +188,7 @@ class _JvBundle:
             return
         fd, self._fd = self._fd, None
         try:
-            fcntl = self._flock()
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            self._unlock_fd(fd)
         finally:
             _jv_os.close(fd)
 
@@ -1054,7 +1101,7 @@ class jv:
                     raise ValueError("review excerpt has a different source locator")
                 declared_span = original["facts"].get("source_span")
                 if declared_span is None:
-                    declared_span = {"line": 1, "end_line": len(source_path.read_text(encoding="utf-8").splitlines())}
+                    declared_span = {"line": 1, "end_line": len(_jv_split_lines(source_path.read_bytes().decode("utf-8")))}
                 record_end = record.get("end_line") if record.get("end_line") is not None else record.get("line")
                 if (record.get("line") != declared_span.get("line")
                         or record_end != declared_span.get("end_line")):
@@ -1095,19 +1142,23 @@ class jv:
             bundle.release()
 
     @classmethod
+    def _format_review_items(cls, plan, state, drift):
+        return [{"item": item_id, "unit": entry["unit"], "claim": entry["claim"],
+                 "excerpt": entry["excerpt"], "supporting_sources": entry.get("supporting_sources", []),
+                 "model_verdict": entry["model_verdict"],
+                 "uncertainty": entry["uncertainty"], "model": entry["model"],
+                 "fingerprint": entry["fingerprint"], "view": state["items"][item_id]["view"],
+                 "verdict": state["items"][item_id]["verdict"], "stale": drift["items"][item_id],
+                 "history": state["items"][item_id]["history"]}
+                for item_id, entry in sorted(plan["items"].items())]
+
+    @classmethod
     def review_items(cls, path, *, Q, root=None):
         """Every item with its frozen excerpt, model fields, fingerprint, current view, drift reason, and history."""
         bundle = cls._open_review(path)
         try:
             plan, _, state, drift = cls._review_view(bundle, Q, root)
-            return [{"item": item_id, "unit": entry["unit"], "claim": entry["claim"],
-                     "excerpt": entry["excerpt"], "supporting_sources": entry.get("supporting_sources", []),
-                     "model_verdict": entry["model_verdict"],
-                     "uncertainty": entry["uncertainty"], "model": entry["model"],
-                     "fingerprint": entry["fingerprint"], "view": state["items"][item_id]["view"],
-                     "verdict": state["items"][item_id]["verdict"], "stale": drift["items"][item_id],
-                     "history": state["items"][item_id]["history"]}
-                    for item_id, entry in sorted(plan["items"].items())]
+            return cls._format_review_items(plan, state, drift)
         finally:
             bundle.release()
 
@@ -1120,6 +1171,19 @@ class jv:
         finally:
             bundle.release()
 
+    @classmethod
+    def review_snapshot(cls, path, *, Q, root=None):
+        """Atomically read status, items, and frozen root under a single bundle lock."""
+        bundle = cls._open_review(path)
+        try:
+            plan, _, state, drift = cls._review_view(bundle, Q, root)
+            return {
+                "status": cls._review_summary(plan, state, drift),
+                "items": cls._format_review_items(plan, state, drift),
+                "root": plan["root"],
+            }
+        finally:
+            bundle.release()
     @classmethod
     def _review_model_line(cls, entry):
         model = entry["model"]
@@ -1293,9 +1357,13 @@ class jv:
             raise ValueError(f"invalid 1-based evidence span for {rel}: {start}-{end}")
         if end - start + 1 > cls.MAX_EVIDENCE_LINES:
             raise ValueError(f"evidence exceeds {cls.MAX_EVIDENCE_LINES} lines: {rel}:{start}-{end}")
-        if cls._file_sha256(root_path, rel) != snapshot[rel]:
+        src = cls._source_path(root_path, rel)
+        if not src.is_file():
             raise ValueError(f"source changed since extraction: {rel}")
-        lines = cls._source_path(root_path, rel).read_bytes().decode("utf-8").splitlines()
+        raw = src.read_bytes()
+        if _jv_hashlib.sha256(raw).hexdigest() != snapshot[rel]:
+            raise ValueError(f"source changed since extraction: {rel}")
+        lines = _jv_split_lines(raw.decode("utf-8"))
         if end > len(lines):
             raise ValueError(f"evidence span exceeds file: {rel}:{start}-{end}")
         quote = "\n".join(lines[start - 1:end])
@@ -3546,14 +3614,13 @@ class jv:
             return entries
 
         def _locked(self, act):
-            fcntl = _JvBundle._flock()
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.path, "a+b") as handle:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                _JvBundle._lock_fd(handle.fileno(), blocking=True)
                 try:
                     return act(handle, self._read(handle))
                 finally:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    _JvBundle._unlock_fd(handle.fileno())
 
         def entries(self):
             return self._locked(lambda handle, entries: entries)

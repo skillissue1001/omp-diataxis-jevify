@@ -13,6 +13,7 @@ import os
 from pathlib import Path, PurePosixPath
 import secrets
 import stat
+import sys
 
 
 PLAN_SCHEMA = "jevify-evidence/1"
@@ -113,9 +114,139 @@ def _relative(value, *, directory=False):
     return path
 
 
+_HAS_DIR_FD = hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd
+_REPARSE_TAGS = (0xA0000003, 0xA000000C)
+
+
+def _is_reparse(path):
+    if hasattr(path, "is_junction") and path.is_junction():
+        return True
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) in _REPARSE_TAGS
+
+
+def _norm_path(path):
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _final_path_from_fd(fd):
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    handle = msvcrt.get_osfhandle(fd)
+    fn = ctypes.windll.kernel32.GetFinalPathNameByHandleW
+    fn.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    fn.restype = wintypes.DWORD
+    buf = ctypes.create_unicode_buffer(512)
+    written = fn(handle, buf, len(buf), 0)
+    if written == 0:
+        raise ctypes.WinError()
+    if written >= len(buf):
+        buf = ctypes.create_unicode_buffer(written + 1)
+        written = fn(handle, buf, len(buf), 0)
+        if written == 0 or written >= len(buf):
+            raise ctypes.WinError()
+    raw = buf.value
+    if raw.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + raw[8:])
+    if raw.startswith("\\\\?\\"):
+        return Path(raw[4:])
+    return Path(raw)
+
+def _open_temp_excl(path):
+    if sys.platform != "win32":
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    fn = ctypes.windll.kernel32.CreateFileW
+    fn.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    fn.restype = wintypes.HANDLE
+    handle = fn(str(path), 0x40000000 | 0x80 | 0x100, 7, None, 1, 0x80, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError()
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_BINARY)
+    except OSError:
+        ctypes.windll.kernel32.CloseHandle(handle)
+        raise
+
+
+def _set_readonly_fd(fd):
+    if sys.platform != "win32":
+        os.fchmod(fd, stat.S_IREAD)
+        return
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class _FileBasicInfo(ctypes.Structure):
+        _fields_ = [("CreationTime", wintypes.LARGE_INTEGER), ("LastAccessTime", wintypes.LARGE_INTEGER),
+                    ("LastWriteTime", wintypes.LARGE_INTEGER), ("ChangeTime", wintypes.LARGE_INTEGER),
+                    ("FileAttributes", wintypes.DWORD)]
+
+    k32 = ctypes.windll.kernel32
+    handle = msvcrt.get_osfhandle(fd)
+    get_info = k32.GetFileInformationByHandleEx
+    get_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    get_info.restype = wintypes.BOOL
+    set_info = k32.SetFileInformationByHandle
+    set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    set_info.restype = wintypes.BOOL
+    info = _FileBasicInfo()
+    if not get_info(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError()
+    info.CreationTime = info.LastAccessTime = info.LastWriteTime = info.ChangeTime = 0
+    info.FileAttributes |= 0x1
+    if not set_info(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError()
+
+
+
+def _verify_dir_no_escape(parent, expected_parent, root_resolved, relative):
+    if _is_reparse(parent):
+        raise ValueError(f"symlink or junction directory refused: {relative}")
+    resolved = parent.resolve()
+    if not Path(_norm_path(resolved)).is_relative_to(Path(_norm_path(root_resolved))) or _norm_path(resolved) != _norm_path(expected_parent):
+        raise ValueError(f"path escapes its declared root: {relative}")
+
+
+def _verify_fd_path(fd, expected_path, root_resolved):
+    if sys.platform == "win32":
+        actual = _final_path_from_fd(fd)
+        norm_actual, norm_root = _norm_path(actual), _norm_path(root_resolved)
+        if not Path(norm_actual).is_relative_to(Path(norm_root)) or norm_actual != _norm_path(expected_path):
+            return actual, False
+        return actual, True
+    resolved = expected_path.resolve()
+    ok = resolved.is_relative_to(root_resolved)
+    return resolved, ok
+
+
 @contextlib.contextmanager
 def _directory(root, parts=(), *, create=False):
-    """Walk with directory descriptors: neither reads nor publication follow symlinks."""
+    """Walk with directory descriptors on POSIX, or verified symlink/junction-free paths on Windows."""
+    if not _HAS_DIR_FD:
+        root_path = Path(root)
+        if _is_reparse(root_path):
+            raise OSError(f"symlink or junction root refused: {root}")
+        root_resolved = root_path.resolve()
+        current = root_path
+        for part in parts:
+            current = current / part
+            if create and not current.exists() and not _is_reparse(current):
+                current.mkdir(mode=0o700, exist_ok=True)
+            if _is_reparse(current):
+                raise OSError(f"symlink or junction directory refused: {current}")
+            if not current.is_dir():
+                raise NotADirectoryError(str(current))
+            if not Path(_norm_path(current.resolve())).is_relative_to(Path(_norm_path(root_resolved))):
+                raise ValueError("path escapes its declared root")
+        yield current
+        return
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in parts:
@@ -135,6 +266,28 @@ def _directory(root, parts=(), *, create=False):
 def _read(root, relative, maximum):
     path = _relative(str(relative))
     with _directory(root, path.parts[:-1]) as parent:
+        if not _HAS_DIR_FD:
+            root_resolved = Path(root).resolve()
+            expected_parent = root_resolved.joinpath(*path.parts[:-1])
+            expected_target = expected_parent / path.name
+            _verify_dir_no_escape(parent, expected_parent, root_resolved, relative)
+            target = parent / path.name
+            if _is_reparse(target):
+                raise ValueError(f"symlink or junction refused: {relative}")
+            fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f"not a regular file: {relative}")
+                _, ok = _verify_fd_path(stream.fileno(), expected_target, root_resolved)
+                if not ok:
+                    raise ValueError("path escapes its declared root")
+                if info.st_size > maximum:
+                    raise ValueError(f"file exceeds byte limit: {relative}")
+                data = stream.read(maximum + 1)
+                if len(data) > maximum:
+                    raise ValueError(f"file exceeds byte limit: {relative}")
+                return data
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
             size = os.fstat(stream.fileno())
@@ -152,6 +305,54 @@ def _publish(root, relative, data):
     """Publish complete bytes with no-clobber link; crash leaves no admitted partial file."""
     path = _relative(str(relative))
     with _directory(root, path.parts[:-1], create=True) as parent:
+        if not _HAS_DIR_FD:
+            root_resolved = Path(root).resolve()
+            expected_parent = root_resolved.joinpath(*path.parts[:-1])
+            expected_target = expected_parent / path.name
+            _verify_dir_no_escape(parent, expected_parent, root_resolved, relative)
+            target = parent / path.name
+            temp_name = ".pending-" + secrets.token_hex(16)
+            temporary = parent / temp_name
+            expected_temp = expected_parent / temp_name
+            fd = _open_temp_excl(temporary)
+            temp_unlinked = False
+            cleanup_path = temporary
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    actual, ok = _verify_fd_path(stream.fileno(), expected_temp, root_resolved)
+                    cleanup_path = actual
+                    if not ok:
+                        raise ValueError(f"path escapes its declared root: {relative}")
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    if sys.platform != "win32":
+                        _set_readonly_fd(stream.fileno())
+                    _verify_dir_no_escape(parent, expected_parent, root_resolved, relative)
+                    if _is_reparse(target):
+                        raise ValueError(f"symlink or junction refused: {relative}")
+                    try:
+                        os.link(temporary, target)
+                    except FileExistsError:
+                        if _read(root, path, len(data)) != data:
+                            raise ValueError(f"immutable artifact conflicts: {relative}")
+                        return
+                    os.unlink(temporary)
+                    temp_unlinked = True
+                    vfd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                    try:
+                        _, ok = _verify_fd_path(vfd, expected_target, root_resolved)
+                    finally:
+                        os.close(vfd)
+                    if not ok:
+                        raise ValueError(f"path escapes its declared root: {relative}")
+                    if sys.platform == "win32":
+                        _set_readonly_fd(stream.fileno())
+            finally:
+                if not temp_unlinked:
+                    with contextlib.suppress(OSError):
+                        os.unlink(cleanup_path)
+            return
         temporary = ".pending-" + secrets.token_hex(16)
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o600, dir_fd=parent)
@@ -170,7 +371,6 @@ def _publish(root, relative, data):
             os.fsync(parent)
         finally:
             os.unlink(temporary, dir_fd=parent)
-
 
 def _decode(data, label):
     try:
@@ -329,7 +529,7 @@ def _inventory(root, descriptor, limits):
                         raise ValueError("inventory traversal exceeds bound")
                     names.append(entry.name)
             for name in sorted(names):
-                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                mode = (os.stat(name, dir_fd=fd, follow_symlinks=False) if _HAS_DIR_FD else os.lstat(fd / name)).st_mode
                 relative = PurePosixPath(*relative_parts, name)
                 if stat.S_ISLNK(mode):
                     raise ValueError("inventory contains a symlink")

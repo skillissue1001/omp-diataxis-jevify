@@ -18,6 +18,8 @@ governance rules.
 | `dj.render_doc_state(unit)` | Renders a unit with line span, deterministic signals, and explicit untrusted-data framing. |
 | `dj.load_reference(name)` | Loads vendored `quadrants`, `compass`, or `anti-patterns` Markdown reference text. |
 
+`globs` on `scan_docs` and `doc_units` implements explicit-mode `Path.glob(pattern, case_sensitive=(os.name != "nt"))` (Python >=3.13) over regular files enumerated by the junction-safe walker, with two deliberate rules: (1) on Windows it follows explicit `case_sensitive=False` rather than upstream v0.3.2 / default `Path.glob` (selecting Unicode case-fold literals like `\u212a`, `\u017f`, `\u212b`, Deseret, `\u0130`, `\u0131` and selecting nothing for Win32 trailing dot/space aliases `a.md.`/`a.md ` so results depend only on enumerated names and the pattern across NTFS, case-sensitive NTFS dirs, and SMB); (2) any pattern with a `..` segment raises `ValueError` (alongside empty/dot-only patterns; anchored patterns raise `NotImplementedError`).
+
 ### Frozen Diátaxis rubrics and policy
 
 | Symbol | Questions |

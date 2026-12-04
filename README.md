@@ -36,7 +36,7 @@ from the helper reports `grants_authority: False`.
 ## Install
 
 ```sh
-omp plugin install 'git+https://github.com/ericjuta/omp-diataxis-jevify.git#v0.3.2'
+omp plugin install 'git+https://github.com/tradestream-be/omp-diataxis-jevify.git#v0.4.0'
 ```
 
 Add `--force` to replace an existing installation, or pass a local path to link a checkout. Other
@@ -63,6 +63,10 @@ Python 3.10 or newer, standard library only:
 ```sh
 python3 -m unittest discover -s tests -v
 ```
+
+### Glob contract
+
+`dj.scan_docs(..., globs=...)` and `dj.doc_units(..., globs=...)` follow explicit-mode `Path.glob(pattern, case_sensitive=(os.name != "nt"))` on Python >=3.13 over regular files enumerated by the junction-safe walker. On Windows this deliberately diverges from upstream v0.3.2 and default `Path.glob` (`case_sensitive=None`): Unicode case-fold literals (`\u212a`, `\u017f`, `\u212b`, Deseret, `\u0130`, `\u0131`) select the case-fold match and Win32 trailing dot/space aliases (`a.md.`, `a.md `) select nothing, so selection depends only on enumerated names and the pattern across NTFS, case-sensitive NTFS directories, and SMB. As a deliberate deviation from `Path.glob`, any pattern with a `..` segment raises `ValueError` (alongside empty/dot-only patterns; anchored patterns raise `NotImplementedError`).
 
 ## Licence and attribution
 

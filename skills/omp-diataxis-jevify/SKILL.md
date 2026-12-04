@@ -3,7 +3,7 @@ name: omp-diataxis-jevify
 description: "Diátaxis rubric-first documentation classification, doc-set auditing, anti-pattern detection, mixed-mode split planning, and doc-to-contract drift review built on omp-jevify (jv) and vendoring keithpatton/diataxis-agent-skill. Enforces quadrant purity across tutorials, how-to guides, reference, and explanation with deterministic pre-checks, frozen rubrics, source-bound review inboxes, and refusal-as-success. Use when auditing a docs folder, classifying docs by Diátaxis quadrant, restructuring mixed-mode docs, checking documentation drift against code, or gating new doc generation."
 license: CC-BY-SA-4.0
 metadata:
-  version: 0.3.2
+  version: 0.4.0
   upstream_jevify: https://github.com/ericjuta/omp-jevify/tree/main/skills/jevify
   upstream_diataxis: https://github.com/keithpatton/diataxis-agent-skill
 ---
@@ -90,6 +90,13 @@ first `jv.run` fails with `judge submission failed: 'judge_batch'`. On a host wi
 small sets directly or bind structured answers with `jv.adopt`.
 
 Read [reference.md](reference.md) on demand for full helper APIs and runnable recipes.
+
+## Glob and path contract
+
+- `dj.scan_docs(..., globs=...)` and `dj.doc_units(..., globs=...)` match `Path.glob(pattern, case_sensitive=(os.name != "nt"))` on Python >=3.13, restricted to regular files and to names enumerated by the junction-safe walker (skipping `skip_dirs`, symlinks, and Windows junctions).
+- **Deliberate divergence from upstream v0.3.2 / default `Path.glob` (`case_sensitive=None`) on Windows:** on Windows, upstream v0.3.2 and default `Path.glob` select nothing for Unicode case-fold literals (`\u212a` Kelvin, `\u017f` long s, `\u212b` Angstrom, Deseret `\U00010400`/`\U00010428`, `\u0130` dotted I, `\u0131` dotless i), while explicit mode (`case_sensitive=False`) selects the case-fold match. For Win32 trailing dot/space aliases (`a.md.`, `a.md `), upstream v0.3.2 and default `Path.glob` select the aliased file, while explicit mode selects nothing. Matching depends only on enumerated names and the pattern, so results are identical across NTFS, case-sensitive NTFS directories, and SMB.
+- **Deliberate deviation from `Path.glob` for `..`:** any pattern containing a `..` segment (`..`, `../`, `docs/..`, `docs/../a.md`, `docs/sub/../a.md`, `**/..`, `docs/**/../a.md`) raises `ValueError`, alongside empty/dot-only patterns. Anchored patterns raise `NotImplementedError`.
+- **Read and write error semantics:** on a `FileNotFoundError` at a document or citation read site, `os.lstat` classifies the path (absent errors skip during walks or expire citations; faults such as dead UNC shares raise; if `os.lstat` succeeds, the original `FileNotFoundError` raises). Cache and ledger writes publish atomically via temp file + 4-attempt `PermissionError` retry on replace and cleanup unlink, always preserving the original exception; any temp left after 4 denied cleanups stays hidden (`.*.tmp`) and unselected by scans.
 
 ## The Diátaxis Compass and frozen rubrics
 

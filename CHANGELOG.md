@@ -3,6 +3,18 @@
 All notable changes to this project are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-04
+
+### Added
+
+- Fast cross-platform parser and stat/hash cache (`2.6x` warm text speedup, `2.3x` warm section speedup on the 28-doc corpus; verified 1-byte same-size mutation cache invalidation).
+- Shrinking property-based test suite (`tests/test_diataxis_properties.py`, 50 passed) and per-version Python 3.10+ explicit-mode glob oracle table.
+- Formal TLA+ history-log specification (`docs/formal/DiataxisAdjudication.tla`) verified by TLC2 (`8,404,190` states generated, `693,468` distinct states, `10/10` planted safety mutants killed).
+
+### Fixed
+
+- Windows atomic replace retry on transient `PermissionError`, isolated publish retry, handle-based `_publish` chmod, rollback unlink retry, and `lstat`-classified open `FileNotFoundError`.
+
 ## [0.3.2] - 2026-12-01
 
 ### Added
